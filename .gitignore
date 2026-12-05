@@ -1,0 +1,33 @@
+# Secrets (never commit real API keys or local env files)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Browser profiles, local SQLite memory, dumps & scraped exports
+profiles/
+exports/
+agent_memory.db
+agent_memory.db-*
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sql
+*.dump
+
+# Local agent skills (kept local, not pushed)
+Skills/
+
+# Logs
+*.log
