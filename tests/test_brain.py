@@ -428,3 +428,160 @@ def test_plan_task_verifies_prompt_and_returns_checklist():
     assert "- [ ] 2. Draft in Tab 2" in prompt
     assert "RECENTLY READ OTHER TABS" in prompt
     assert "Write a 200-word essay on AI." in prompt
+
+
+def test_resume_anchor_injected_into_prompt():
+    settings = Settings(gemini_api_key="test-key", min_request_interval_sec=0.0)
+    brain = GeminiBrain(settings, client=_FakeClient([]))
+    prompt = brain.build_user_prompt(
+        goal="Complete 5-page survey with 4/5 rating",
+        progress_summary="Finished pages 1-3",
+        recent_actions=[],
+        snapshot_text="URL: https://survey.local/page4",
+        resume_anchor={
+            "task_id": 17,
+            "goal": "Complete 5-page survey with 4/5 rating",
+            "progress_summary": "Finished pages 1-3",
+            "stop_reason": "429 RESOURCE_EXHAUSTED",
+            "last_url": "https://survey.local/page4",
+        },
+    )
+    assert "USER GOAL: Complete 5-page survey with 4/5 rating" in prompt
+    assert "RESUMING INTERRUPTED TASK (STRICT RESUME ANCHOR" in prompt
+    assert "Task ID         : #17" in prompt
+    assert "Completed So Far: Finished pages 1-3" in prompt
+    assert "Stopped Because : 429 RESOURCE_EXHAUSTED" in prompt
+    assert "Saved URL       : https://survey.local/page4" in prompt
+    assert "do NOT restart from Step 1" in prompt
+
+
+def test_smoke_test_auto_adapts_json_mode_strips_fences_and_logs_usage(monkeypatch):
+    usage_events = []
+    settings = Settings(gemini_api_key="test-key", min_request_interval_sec=0.0)
+    brain = GeminiBrain(
+        settings,
+        client=_FakeClient(
+            [
+                SimpleNamespace(
+                    text='Here is JSON:\n```json\n{"reason":"ok","progress_update":"done","actions":[{"tool":"done","summary":"ok"}]}\n```',
+                    parsed=None,
+                    usage_metadata=SimpleNamespace(prompt_token_count=120, candidates_token_count=35),
+                )
+            ]
+        ),
+        usage_callback=lambda **kw: usage_events.append(kw),
+    )
+
+    # 1. Markdown-fenced JSON parsing + vision JPEG pass-through + usage logging
+    dec = brain.decide(
+        goal="Inspect image",
+        progress_summary="",
+        recent_actions=[],
+        snapshot_text="empty canvas",
+        visual_jpeg=b"\xff\xd8\xff\xe0fakejpeg",
+        task_id=9,
+    )
+    assert dec.actions[0].tool == "done"
+    assert len(usage_events) == 1
+    assert usage_events[0]["prompt_tokens"] == 120
+    assert usage_events[0]["output_tokens"] == 35
+    assert usage_events[0]["status"] == "ok"
+    assert usage_events[0]["task_id"] == 9
+
+    # 2. Smoke test auto-adapts supports_json_mode=False when endpoint rejects response_format
+    seen_rf = []
+
+    class _FakeResp:
+        def __init__(self, body_dict):
+            self._b = json.dumps(body_dict).encode("utf-8")
+
+        def read(self):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=60):
+        body = json.loads(req.data.decode("utf-8"))
+        seen_rf.append("response_format" in body)
+        if "response_format" in body:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error": "response_format is not supported"}'),
+            )
+        return _FakeResp(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '```json\n{"reason":"ok","progress_update":"ok","actions":[{"tool":"done","summary":"ok"}]}\n```'
+                        }
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    prov = LLMProviderConfig(
+        provider="openai_compatible",
+        model="local-model",
+        api_key="ollama",
+        base_url="http://localhost:11434/v1",
+        name="ollama-local",
+        supports_json_mode=True,
+    )
+    res = brain.smoke_test_profile(prov)
+    assert res["ok"] is True
+    assert res["supports_json_mode"] is False
+    assert seen_rf == [True, True, False]
+
+
+def test_build_user_prompt_reasoning_mode_on_vs_off():
+    settings = Settings(gemini_api_key="test-key")
+    brain = GeminiBrain(settings, client=_FakeClient([]))
+    r_ctx = {
+        "past_lessons": [
+            {
+                "task_id": 2,
+                "status": "done",
+                "goal": "Export invoice",
+                "summary": "Used Statements tab",
+                "stop_reason": "",
+                "notes": ["[fact] Outcome: Statements tab holds PDFs."],
+            }
+        ],
+        "scratchpad": {"month": "March"},
+        "recent_reasoning": [{"step_num": 1, "result": "ok", "reason": "Opened menu", "error_msg": ""}],
+    }
+
+    prompt_on = brain.build_user_prompt(
+        goal="Download March invoice",
+        progress_summary="Started",
+        recent_actions=[],
+        snapshot_text="URL: https://billing.example.com",
+        reasoning_mode=True,
+        reasoning_context=r_ctx,
+    )
+    assert "MEMORY & REASONING CONTEXT" in prompt_on
+    assert "Used Statements tab" in prompt_on
+    assert "month: March" in prompt_on
+    assert "Opened menu" in prompt_on
+    assert "REASONING MODE: ON" in prompt_on
+
+    prompt_off = brain.build_user_prompt(
+        goal="Download March invoice",
+        progress_summary="Started",
+        recent_actions=[],
+        snapshot_text="URL: https://billing.example.com",
+        reasoning_mode=False,
+        reasoning_context=r_ctx,
+    )
+    assert "MEMORY & REASONING CONTEXT" not in prompt_off
+    assert "Used Statements tab" not in prompt_off
+    assert "REASONING MODE: OFF" in prompt_off

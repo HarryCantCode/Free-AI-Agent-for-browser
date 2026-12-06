@@ -951,3 +951,267 @@ def test_agent_stops_infinite_read_page_loop_on_unchanged_page(tmp_path):
     assert res["status"] == "done"
     assert "called read_page multiple times" in brain.calls[2]["extra_feedback"]
     memory.close()
+
+
+def test_agent_resume_injects_strict_anchor_and_offers_url_navigation(tmp_path):
+    settings = Settings(gemini_api_key="k", trust_mode="balanced", db_path=tmp_path / "m15.db")
+    memory = MemoryStore(settings.db_path)
+
+    tid = memory.create_task("Finish quiz Q4-Q5", "edge", "balanced", "https://quiz.local/q4")
+    memory.update_task(
+        tid,
+        status="failed",
+        current_url="https://quiz.local/q4",
+        step_count=8,
+        progress_summary="Completed Q1-Q3",
+        stop_reason="Rate limit exhausted",
+    )
+
+    def exec_fn(action, page):
+        if action.get("tool") == "goto":
+            page.url = action["url"]
+        return True, "ok"
+
+    browser = _FakeBrowser("https://other.local/home", actions_fn=exec_fn)
+    snaps = [_snap("https://quiz.local/q4", "q4_hash")]
+    brain = _FakeBrain(
+        [
+            AgentDecision(
+                reason="Continuing from Q4 toward Original Goal",
+                progress_update="Completed Q4-Q5",
+                actions=[ActionCall(tool="done", summary="Finished quiz Q4-Q5")],
+            )
+        ]
+    )
+    ui = _FakeUI(answers=[("answer", "Navigate back to saved URL (https://quiz.local/q4)")])
+    agent = BrowserAgent(
+        settings=settings,
+        browser=browser,
+        distiller=_FakeDistiller(snaps),
+        brain=brain,
+        safety=SafetyGuard(),
+        memory=memory,
+        ui=ui,
+    )
+
+    res = agent.run("", resume_task_id=tid)
+    assert res["status"] == "done"
+    assert browser.executed[0] == {"tool": "goto", "url": "https://quiz.local/q4"}
+    anchor = brain.calls[0]["resume_anchor"]
+    assert anchor is not None
+    assert anchor["task_id"] == tid
+    assert anchor["goal"] == "Finish quiz Q4-Q5"
+    assert anchor["progress_summary"] == "Completed Q1-Q3"
+    assert anchor["stop_reason"] == "Rate limit exhausted"
+    assert anchor["last_url"] == "https://quiz.local/q4"
+    memory.close()
+
+
+def test_agent_scratchpad_list_tabs_and_on_demand_inspect_visual(tmp_path):
+    settings = Settings(gemini_api_key="k", trust_mode="balanced", db_path=tmp_path / "m16.db")
+    memory = MemoryStore(settings.db_path)
+
+    class _VisualBrowser(_FakeBrowser):
+        def __init__(self):
+            super().__init__("https://canvas.local/app")
+            self.screenshots = 0
+
+        def list_tabs(self):
+            return [
+                {"index": 1, "title": "Instructions", "url": "https://lms.local", "active": False},
+                {"index": 2, "title": "Canvas App", "url": "https://canvas.local/app", "active": True},
+            ]
+
+        def capture_viewport_jpeg(self, quality=60):
+            self.screenshots += 1
+            return b"\xff\xd8\xffFAKEJPEG"
+
+    snaps = [
+        _snap("https://canvas.local/app", "c1"),
+        _snap("https://canvas.local/app", "c1"),
+        _snap("https://canvas.local/app", "c1"),
+        _snap("https://canvas.local/app", "c1"),
+    ]
+    browser = _VisualBrowser()
+    brain = _FakeBrain(
+        [
+            AgentDecision(
+                reason="Save note to scratchpad and list tabs",
+                progress_update="Saving note",
+                actions=[
+                    ActionCall(tool="save_note", note_key="rules", note_content="Include 3 bullet points"),
+                    ActionCall(tool="list_tabs"),
+                ],
+            ),
+            AgentDecision(
+                reason="Read scratchpad note back",
+                progress_update="Reading note",
+                actions=[ActionCall(tool="read_note", note_key="rules")],
+            ),
+            AgentDecision(
+                reason="Page is canvas-heavy, request one-shot visual screenshot",
+                progress_update="Inspecting visually",
+                actions=[ActionCall(tool="inspect_visual", visual_reason="Canvas chart has no DOM text")],
+            ),
+            AgentDecision(
+                reason="Finish using visual info",
+                progress_update="Done",
+                actions=[ActionCall(tool="done", summary="Read canvas chart and applied 3 bullet points")],
+            ),
+        ]
+    )
+    agent = BrowserAgent(
+        settings=settings,
+        browser=browser,
+        distiller=_FakeDistiller(snaps),
+        brain=brain,
+        safety=SafetyGuard(),
+        memory=memory,
+        ui=_FakeUI(),
+    )
+    res = agent.run("Analyze canvas chart using rules")
+    assert res["status"] == "done"
+    assert browser.screenshots == 1
+    assert "Instructions" in brain.calls[1]["extra_feedback"]
+    assert "Include 3 bullet points" in brain.calls[2]["extra_feedback"]
+    # Visual JPEG attached ONLY on the single step immediately following inspect_visual
+    assert brain.calls[0]["visual_jpeg"] is None
+    assert brain.calls[2]["visual_jpeg"] is None
+    assert brain.calls[3]["visual_jpeg"] == b"\xff\xd8\xffFAKEJPEG"
+    memory.close()
+
+
+def test_agent_mid_task_429_offers_verified_profile_switch(tmp_path, monkeypatch):
+    settings = Settings(gemini_api_key="k", trust_mode="balanced", db_path=tmp_path / "m17.db")
+    memory = MemoryStore(settings.db_path)
+    memory.upsert_llm_profile(
+        name="gemini-main",
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+        env_var="GEMINI_API_KEY",
+        verified=True,
+        is_active=True,
+    )
+    memory.upsert_llm_profile(
+        name="groq-backup",
+        provider="groq",
+        model="llama-3.3-70b-versatile",
+        base_url="https://api.groq.com/openai/v1",
+        env_var="LLM_KEY_GROQ_BACKUP",
+        verified=True,
+        is_active=False,
+    )
+    monkeypatch.setenv("LLM_KEY_GROQ_BACKUP", "gsk_valid_backup_key")
+
+    class _QuotaSwitchBrain:
+        def __init__(self):
+            self.active_provider_name = "gemini-main"
+            self.switched_to = []
+            self.calls = 0
+
+        def set_providers(self, providers):
+            self.active_provider_name = providers[0].name
+            self.switched_to.append(providers[0].name)
+
+        def decide(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED: daily quota exceeded")
+            return AgentDecision(
+                reason="Continued on Groq backup",
+                progress_update="Done",
+                actions=[ActionCall(tool="done", summary="Finished on groq-backup")],
+            )
+
+    brain = _QuotaSwitchBrain()
+    ui = _FakeUI(answers=[("answer", "Switch to groq-backup (groq:llama-3.3-70b-versatile)")])
+    agent = BrowserAgent(
+        settings=settings,
+        browser=_FakeBrowser("https://example.com"),
+        distiller=_FakeDistiller([_snap("https://example.com", "h1"), _snap("https://example.com", "h1")]),
+        brain=brain,
+        safety=SafetyGuard(),
+        memory=memory,
+        ui=ui,
+    )
+    res = agent.run("Finish task after 429")
+    assert res["status"] == "done"
+    assert brain.switched_to == ["groq-backup"]
+    assert memory.get_active_llm_profile()["name"] == "groq-backup"
+    memory.close()
+
+
+def test_agent_reasoning_mode_on_injects_memory_and_off_skips_memory_and_ui_print(tmp_path):
+    db_path = tmp_path / "reason_mode.db"
+    memory = MemoryStore(db_path)
+
+    # Seed an earlier completed task on the same domain so memory recall has a lesson
+    old_tid = memory.create_task("Check billing portal", "edge", "balanced", "https://portal.example.com/home")
+    memory.update_task(
+        old_tid,
+        status="done",
+        current_url="https://portal.example.com/home",
+        progress_summary="Clicked Invoices tab to view balance.",
+    )
+
+    # 1. Reasoning mode ON: injects reasoning_context, prints [AI] reason, saves outcome lesson
+    settings_on = Settings(gemini_api_key="k", reasoning_mode=True, db_path=db_path)
+    brain_on = _FakeBrain(
+        [
+            AgentDecision(
+                reason="Recalled Invoices tab from past task on portal.example.com",
+                progress_update="Done",
+                actions=[ActionCall(tool="done", summary="Checked portal balance via Invoices tab.")],
+            )
+        ]
+    )
+    ui_on = _FakeUI()
+    agent_on = BrowserAgent(
+        settings=settings_on,
+        browser=_FakeBrowser("https://portal.example.com/home"),
+        distiller=_FakeDistiller([_snap("https://portal.example.com/home", "p1")]),
+        brain=brain_on,
+        safety=SafetyGuard(),
+        memory=memory,
+        ui=ui_on,
+    )
+    res_on = agent_on.run("Check billing balance")
+    assert res_on["status"] == "done"
+    assert brain_on.calls[0]["reasoning_mode"] is True
+    r_ctx = brain_on.calls[0]["reasoning_context"]
+    assert r_ctx is not None
+    assert any(l["task_id"] == old_tid for l in r_ctx["past_lessons"])
+    assert any("[AI] Recalled Invoices tab" in msg for msg in ui_on.infos)
+    saved_notes = memory.get_task_notes(res_on["task_id"])
+    assert any("Outcome: Checked portal balance" in n["content"] for n in saved_notes)
+
+    # 2. Reasoning mode OFF: skips memory recall & suppresses [AI] terminal print, but keeps SQLite audit log
+    settings_off = Settings(gemini_api_key="k", reasoning_mode=False, db_path=db_path)
+    brain_off = _FakeBrain(
+        [
+            AgentDecision(
+                reason="Silent fast completion",
+                progress_update="Done",
+                actions=[ActionCall(tool="done", summary="Fast mode done.")],
+            )
+        ]
+    )
+    ui_off = _FakeUI()
+    agent_off = BrowserAgent(
+        settings=settings_off,
+        browser=_FakeBrowser("https://portal.example.com/home"),
+        distiller=_FakeDistiller([_snap("https://portal.example.com/home", "p1")]),
+        brain=brain_off,
+        safety=SafetyGuard(),
+        memory=memory,
+        ui=ui_off,
+    )
+    res_off = agent_off.run("Quick check billing balance")
+    assert res_off["status"] == "done"
+    assert brain_off.calls[0]["reasoning_mode"] is False
+    assert brain_off.calls[0]["reasoning_context"] is None
+    assert not any(msg.startswith("[AI]") for msg in ui_off.infos)
+    actions = memory.get_recent_actions(res_off["task_id"])
+    assert len(actions) == 1
+    assert actions[0]["reason"] == "Silent fast completion"
+    memory.close()

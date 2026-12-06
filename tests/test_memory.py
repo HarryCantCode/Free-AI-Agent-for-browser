@@ -127,3 +127,163 @@ def test_scraped_items_deduplicate_across_pages(tmp_path):
         recalled_q = store.search_memory(query="Item 2")
         assert len(recalled_q["scraped_items"]) == 1
         assert recalled_q["scraped_items"][0]["title"] == "Item 2"
+
+
+def test_resume_anchor_stop_reason_abandoned_and_legacy_migration(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "legacy_memory.db"
+    # Create legacy tasks table without stop_reason or 'abandoned' in CHECK constraint
+    conn = sqlite3.connect(str(db_path))
+    with conn:
+        conn.executescript(
+            """
+            CREATE TABLE tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                goal TEXT NOT NULL,
+                browser TEXT NOT NULL,
+                trust_mode TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('running','paused','cancelled','done','failed')),
+                current_url TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                progress_summary TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO tasks (goal, browser, trust_mode, status, current_url, step_count, progress_summary, created_at, updated_at)
+            VALUES ('Legacy survey', 'edge', 'balanced', 'failed', 'https://lms.local/q3', 6, 'Answered 2/5', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z');
+            """
+        )
+    conn.close()
+
+    with MemoryStore(db_path) as store:
+        # Migrated failed task is resumable
+        latest = store.get_latest_resumable_task()
+        assert latest is not None
+        assert latest["goal"] == "Legacy survey"
+        tid = int(latest["id"])
+
+        store.update_task(tid, status="failed", stop_reason="429 quota exceeded")
+        anchor = store.get_resume_anchor(tid)
+        assert anchor is not None
+        assert anchor["goal"] == "Legacy survey"
+        assert anchor["last_url"] == "https://lms.local/q3"
+        assert anchor["stop_reason"] == "429 quota exceeded"
+        assert anchor["progress_summary"] == "Answered 2/5"
+
+        # Abandoning marks status='abandoned' and excludes from resumable lookup
+        store.abandon_task(tid, reason="User started new task")
+        abandoned = store.get_task(tid)
+        assert abandoned is not None
+        assert abandoned["status"] == "abandoned"
+        assert abandoned["stop_reason"] == "User started new task"
+        assert store.get_latest_resumable_task() is None
+
+
+def test_llm_profiles_usage_scratchpad_and_workflows(tmp_path):
+    with MemoryStore(tmp_path / "full_features.db") as store:
+        # 1. Auto-import default Gemini profile & add Groq backup
+        assert store.ensure_default_gemini_profile("gemini-3.5-flash-lite", has_key=True) is True
+        assert store.ensure_default_gemini_profile("gemini-3.5-flash-lite", has_key=True) is False
+        store.upsert_llm_profile(
+            name="groq-llama",
+            provider="groq",
+            model="llama-3.3-70b-versatile",
+            base_url="https://api.groq.com/openai/v1",
+            env_var="LLM_KEY_GROQ_LLAMA",
+            supports_json_mode=True,
+            verified=True,
+            is_active=False,
+        )
+        assert store.get_active_llm_profile()["name"] == "gemini-main"
+        assert store.set_active_llm_profile("groq-llama") is True
+        assert store.get_active_llm_profile()["name"] == "groq-llama"
+
+        # 2. Per-LLM usage stats
+        tid = store.create_task("Cross-tab task", "edge", "balanced")
+        store.record_llm_usage(
+            profile_name="gemini-main", task_id=tid, prompt_tokens=500, output_tokens=120, latency_ms=400, status="ok"
+        )
+        store.record_llm_usage(
+            profile_name="gemini-main", task_id=tid, prompt_tokens=0, output_tokens=0, latency_ms=200, status="rate_limited"
+        )
+        stats = store.get_llm_usage_stats()
+        assert len(stats) == 1
+        assert stats[0]["profile_name"] == "gemini-main"
+        assert stats[0]["calls"] == 2
+        assert stats[0]["ok_calls"] == 1
+        assert stats[0]["rate_limited_calls"] == 1
+        assert stats[0]["total_prompt_tokens"] == 500
+        assert stats[0]["total_output_tokens"] == 120
+
+        # 3. Scratchpad notes
+        store.save_scratchpad_note(tid, "tab1_rules", "Use formal tone and 3 paragraphs.")
+        assert store.read_scratchpad_note(tid, "tab1_rules") == "Use formal tone and 3 paragraphs."
+        assert "tab1_rules" in store.list_scratchpad_notes(tid)
+
+        # 4. Saved workflows
+        store.save_workflow(
+            name="daily-mail",
+            goal="Check Gmail inbox and summarize urgent emails",
+            start_url="https://mail.google.com",
+            trust_mode="readonly",
+        )
+        wf = store.get_workflow("DAILY-MAIL")
+        assert wf is not None
+        assert wf["start_url"] == "https://mail.google.com"
+        assert wf["trust_mode"] == "readonly"
+        assert len(store.list_workflows()) == 1
+        assert store.delete_workflow("daily-mail") is True
+        assert store.list_workflows() == []
+
+
+def test_get_reasoning_context_recalls_past_lessons_scratchpad_and_recent_reasoning(tmp_path):
+    with MemoryStore(tmp_path / "reasoning_ctx.db") as store:
+        # Earlier completed task on the same domain
+        old_tid = store.create_task(
+            "Download monthly invoice from portal",
+            "edge",
+            "balanced",
+            "https://billing.example.com/invoices",
+        )
+        store.update_task(
+            old_tid,
+            status="done",
+            current_url="https://billing.example.com/invoices",
+            progress_summary="Used Billing > Statements menu to export PDF.",
+        )
+        store.add_task_note(old_tid, "fact", "Outcome: Statements tab holds monthly PDFs.")
+
+        # Unrelated task should not match
+        other_tid = store.create_task("Watch cat videos", "edge", "balanced", "https://youtube.com")
+        store.update_task(
+            other_tid,
+            status="done",
+            current_url="https://youtube.com",
+            progress_summary="Watched a video.",
+        )
+
+        # Active task on the same domain
+        cur_tid = store.create_task(
+            "Download March invoice",
+            "edge",
+            "balanced",
+            "https://billing.example.com/dashboard",
+        )
+        store.save_scratchpad_note(cur_tid, "target_month", "March 2026")
+        store.record_action(
+            cur_tid, 1, "https://billing.example.com/dashboard", {"tool": "click", "element_id": 4},
+            "Opening Billing dropdown to find statements", "ok",
+        )
+
+        ctx = store.get_reasoning_context(
+            task_id=cur_tid,
+            goal="Download March invoice",
+            current_url="https://billing.example.com/dashboard",
+        )
+        assert ctx["scratchpad"] == {"target_month": "March 2026"}
+        assert len(ctx["recent_reasoning"]) == 1
+        assert "Opening Billing dropdown" in ctx["recent_reasoning"][0]["reason"]
+        assert len(ctx["past_lessons"]) == 1
+        assert ctx["past_lessons"][0]["task_id"] == old_tid
+        assert any("Statements tab" in n for n in ctx["past_lessons"][0]["notes"])

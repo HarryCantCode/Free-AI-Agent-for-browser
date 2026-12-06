@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import os
 import sys
 from typing import Literal, Optional
 from urllib.parse import urlparse
@@ -14,6 +16,8 @@ from browser import BrowserController, CDPAttachError
 from config import (
     BASE_DIR,
     ConfigError,
+    DEFAULT_GEMINI_MODEL,
+    LLMProviderConfig,
     Settings,
     VALID_BROWSERS,
     VALID_SPEED_PROFILES,
@@ -24,13 +28,17 @@ from config import (
     has_any_llm_provider,
     has_valid_api_key,
     load_settings,
+    make_profile_env_var,
+    mask_api_key,
     require_llm_provider,
+    resolve_profile_providers,
+    upsert_env_var,
 )
 from distiller import PageDistiller
 from memory import MemoryStore
 from safety import SafetyGuard
 from scraper import DataScraper, VALID_EXPORT_FORMATS, VALID_SCRAPE_MODES, export_records
-from ui import TerminalUI, render_box, render_divider
+from ui import TerminalUI, render_box, render_divider, render_table
 
 
 def _configure_console_utf8() -> None:
@@ -97,6 +105,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Disable automatic blocker recovery / alternative strategies when stuck.",
     )
     parser.add_argument(
+        "--no-reason",
+        action="store_true",
+        help="Start with memory-backed reasoning mode OFF (fast/low-token; toggle anytime with /reason).",
+    )
+    parser.add_argument(
         "--pick-tab",
         action="store_true",
         help="Show a numbered tab menu on startup instead of auto-selecting the active tab.",
@@ -154,6 +167,11 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="QUERY",
         help="Recall saved memory notes, preferences, tasks, and scraped items from SQLite.",
     )
+    parser.add_argument(
+        "--set-key",
+        action="store_true",
+        help="Securely prompt for GEMINI_API_KEY (hidden input) and save it to .env.",
+    )
     return parser
 
 
@@ -190,6 +208,7 @@ def _run_check_config(settings: Settings) -> int:
         f"Speed profile : {settings.speed_profile} (interval={settings.min_request_interval_sec}s)",
         f"Deep DOM read : {'✓ enabled' if settings.deep_dom_read else 'disabled'} (max {settings.max_snapshot_chars} chars)",
         f"Alternatives  : {'✓ enabled' if settings.enable_alternative_strategies else 'disabled'} (blocker recovery)",
+        f"Reasoning mode: {'✓ ON (memory-backed)' if settings.reasoning_mode else 'OFF (fast/low-token)'} (toggle with /reason)",
         f"Gemini model  : {settings.gemini_model}",
         f"SQLite DB     : {settings.db_path}",
         f".env file     : {'✓ present' if env_exists else '✗ not created yet'}",
@@ -269,6 +288,370 @@ def _auto_select_tab(
         print(f"Active tab: [{chosen['index']}] {chosen['title']} — {chosen['url']}")
 
 
+def _run_llm_add_wizard(
+    memory: MemoryStore,
+    brain: GeminiBrain,
+    settings: Settings,
+    ui: TerminalUI,
+) -> None:
+    """Interactive /llm add wizard with presets, hidden key input, and 2-step smoke test."""
+    presets = {
+        "1": ("gemini", "", DEFAULT_GEMINI_MODEL, "Google Gemini"),
+        "2": ("groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", "Groq"),
+        "3": ("openrouter", "https://openrouter.ai/api/v1", "google/gemini-2.5-flash", "OpenRouter"),
+        "4": ("ollama", "http://localhost:11434/v1", "qwen2.5:14b", "Local Ollama"),
+        "5": ("custom", "", "gpt-4o-mini", "Custom OpenAI-Compatible"),
+    }
+    print()
+    print(
+        render_box(
+            "⚙ Add LLM Profile",
+            [
+                "  [1] Google Gemini",
+                "  [2] Groq (https://api.groq.com/openai/v1)",
+                "  [3] OpenRouter (https://openrouter.ai/api/v1)",
+                "  [4] Local Ollama (http://localhost:11434/v1 — no key required)",
+                "  [5] Custom OpenAI-Compatible",
+                "  [0] Cancel",
+            ],
+            accent="cyan",
+            style=ui.style,
+        )
+    )
+    choice = input("  Select provider [1-5]: ").strip()
+    if choice not in presets:
+        ui.info("Cancelled adding LLM profile.")
+        return
+
+    prov_type, base_url, default_model, label = presets[choice]
+    if prov_type == "custom":
+        base_url = input("  Base URL (e.g. https://api.deepseek.com/v1): ").strip()
+        parsed = urlparse(base_url)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            ui.warn("Invalid base URL. Must start with http:// or https://.")
+            return
+    elif prov_type == "ollama":
+        entered_url = input(f"  Ollama URL [{base_url}]: ").strip()
+        if entered_url:
+            base_url = entered_url
+
+    default_name = f"{prov_type}-1"
+    profile_name = input(f"  Profile name [{default_name}]: ").strip() or default_name
+    model = input(f"  Model name [{default_model}]: ").strip() or default_model
+
+    env_var = ""
+    api_key = ""
+    if prov_type != "ollama":
+        env_var = "GEMINI_API_KEY" if (prov_type == "gemini" and profile_name == "gemini-main") else make_profile_env_var(profile_name)
+        while True:
+            api_key = getpass.getpass(f"  API key for {label} (hidden, stored in .env as {env_var}): ").strip()
+            if api_key:
+                break
+            retry = input("  Key cannot be empty. Try again? [y/n]: ").strip().lower()
+            if retry not in {"y", "yes"}:
+                return
+    else:
+        api_key = "ollama"
+
+    while True:
+        candidate = LLMProviderConfig(
+            provider="gemini" if prov_type == "gemini" else "openai_compatible",
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            name=profile_name,
+            supports_json_mode=True,
+        )
+        ui.status(f"Running 2-step smoke test for {profile_name} ({model})...")
+        result = brain.smoke_test_profile(candidate)
+        if result["ok"]:
+            if env_var:
+                upsert_env_var(BASE_DIR / ".env", env_var, api_key)
+                os.environ[env_var] = api_key
+            memory.upsert_llm_profile(
+                name=profile_name,
+                provider=prov_type,
+                model=model,
+                base_url=base_url,
+                env_var=env_var,
+                supports_json_mode=bool(result["supports_json_mode"]),
+                verified=True,
+                is_active=True,
+            )
+            provs = resolve_profile_providers(settings, memory.list_llm_profiles())
+            if provs:
+                brain.set_providers(list(provs))
+            key_disp = mask_api_key(api_key) if env_var else "(none)"
+            ui.show_connection(f"{result['message']} Saved as '{profile_name}' (key={key_disp}, active).")
+            return
+
+        err_kind = result.get("error_kind", "")
+        ui.warn(f"Smoke test failed: {result.get('message', 'Unknown error')}")
+        if err_kind == "auth" and prov_type != "ollama":
+            retry = input("  Re-enter API key? [y/n]: ").strip().lower()
+            if retry in {"y", "yes"}:
+                api_key = getpass.getpass("  API key (hidden): ").strip()
+                continue
+            return
+        if err_kind == "not_found" and result.get("suggested_models"):
+            ui.info("Suggested models: " + ", ".join(result["suggested_models"]))
+        print("  [1] Try another model  │  [2] Save as unverified  │  [3] Cancel")
+        next_step = input("  Choice [1-3]: ").strip()
+        if next_step == "1":
+            model = input(f"  New model name [{model}]: ").strip() or model
+            continue
+        if next_step == "2":
+            if env_var:
+                upsert_env_var(BASE_DIR / ".env", env_var, api_key)
+                os.environ[env_var] = api_key
+            memory.upsert_llm_profile(
+                name=profile_name,
+                provider=prov_type,
+                model=model,
+                base_url=base_url,
+                env_var=env_var,
+                supports_json_mode=bool(result.get("supports_json_mode", True)),
+                verified=False,
+                is_active=False,
+            )
+            ui.show_connection(f"Saved '{profile_name}' as unverified.")
+            return
+        ui.info("Cancelled adding LLM profile.")
+        return
+
+
+def _handle_llm_command(
+    user_prompt: str,
+    memory: MemoryStore,
+    brain: GeminiBrain,
+    settings: Settings,
+    ui: TerminalUI,
+) -> None:
+    parts = user_prompt.split()
+    sub = parts[1].lower() if len(parts) >= 2 else "list"
+    if sub == "add":
+        _run_llm_add_wizard(memory, brain, settings, ui)
+        return
+    if sub == "list":
+        profiles = memory.list_llm_profiles()
+        if not profiles:
+            ui.warn("No LLM profiles stored yet. Run /llm add to add one.")
+            return
+        rows = []
+        for p in profiles:
+            ev = str(p.get("env_var") or "")
+            raw_k = os.environ.get(ev, "") if ev else ""
+            if ev == "GEMINI_API_KEY" and not raw_k:
+                raw_k = settings.gemini_api_key
+            key_disp = "(local)" if str(p.get("provider")) == "ollama" else mask_api_key(raw_k)
+            status_bits = []
+            if p.get("is_active"):
+                status_bits.append("★ active")
+            status_bits.append("verified" if p.get("verified") else "unverified")
+            rows.append([
+                str(p["name"]),
+                str(p["provider"]),
+                str(p["model"]),
+                key_disp,
+                "on" if p.get("supports_json_mode") else "fallback",
+                ", ".join(status_bits),
+            ])
+        print()
+        print(render_divider("⚙ LLM Profiles", width=ui.width, style=ui.style))
+        print(render_table(["Name", "Provider", "Model", "Key", "JSON", "Status"], rows, style=ui.style))
+        return
+    if sub == "use" and len(parts) >= 3:
+        target = parts[2].strip()
+        if not memory.set_active_llm_profile(target):
+            ui.warn(f"LLM profile {target!r} not found. Run /llm list.")
+            return
+        provs = resolve_profile_providers(settings, memory.list_llm_profiles())
+        if provs:
+            brain.set_providers(list(provs))
+            ui.show_connection(f"Active LLM profile set to '{target}' ({brain.active_provider_name}).")
+        else:
+            ui.warn(f"Profile '{target}' selected, but its API key env var is not set.")
+        return
+    if sub == "remove" and len(parts) >= 3:
+        target = parts[2].strip()
+        if memory.delete_llm_profile(target):
+            provs = resolve_profile_providers(settings, memory.list_llm_profiles())
+            if provs:
+                brain.set_providers(list(provs))
+            ui.show_connection(f"Removed LLM profile '{target}'.")
+        else:
+            ui.warn(f"LLM profile {target!r} not found.")
+        return
+    ui.warn("Usage: /llm <add|list|use <name>|remove <name>>")
+
+
+def _show_llm_stats(memory: MemoryStore, ui: TerminalUI) -> None:
+    stats = memory.get_llm_usage_stats()
+    if not stats:
+        ui.info("No LLM usage recorded yet in this database.")
+        return
+    rows = [
+        [
+            str(s["profile_name"]),
+            str(s["calls"]),
+            str(s["ok_calls"]),
+            str(s["rate_limited_calls"]),
+            str(s["error_calls"]),
+            str(s["total_prompt_tokens"]),
+            str(s["total_output_tokens"]),
+            f"{s['avg_latency_ms']}ms",
+        ]
+        for s in stats
+    ]
+    print()
+    print(render_divider("▤ Per-LLM Usage Stats", width=ui.width, style=ui.style))
+    print(
+        render_table(
+            ["Profile", "Calls", "OK", "429", "Err", "Prompt Tok", "Out Tok", "Avg Lat"],
+            rows,
+            style=ui.style,
+        )
+    )
+
+
+def _handle_workflow_command(
+    user_prompt: str,
+    memory: MemoryStore,
+    ui: TerminalUI,
+) -> None:
+    parts = user_prompt.split(maxsplit=3)
+    sub = parts[1].lower() if len(parts) >= 2 else "list"
+    if sub == "list":
+        wfs = memory.list_workflows()
+        if not wfs:
+            ui.info("No saved workflows yet. Save one with: /workflow save <name>")
+            return
+        rows = [
+            [
+                str(w["name"]),
+                str(w["goal"]),
+                str(w["start_url"] or "-"),
+                str(w["trust_mode"] or "(default)"),
+            ]
+            for w in wfs
+        ]
+        print()
+        print(render_divider("⚡ Saved Workflows", width=ui.width, style=ui.style))
+        print(render_table(["Name", "Goal", "Start URL", "Trust"], rows, style=ui.style))
+        return
+    if sub == "save" and len(parts) >= 3:
+        wf_name = parts[2].strip().lower()
+        goal = parts[3].strip() if len(parts) == 4 else input("  Workflow goal: ").strip()
+        if not goal:
+            ui.warn("Workflow goal cannot be empty.")
+            return
+        start_url = input("  Start URL (optional, press Enter to skip): ").strip()
+        trust_mode = input("  Trust mode override [strict/balanced/readonly/turbo] (optional): ").strip().lower()
+        if trust_mode and trust_mode not in VALID_TRUST_MODES:
+            ui.warn(f"Invalid trust mode {trust_mode!r}. Ignoring override.")
+            trust_mode = ""
+        memory.save_workflow(name=wf_name, goal=goal, start_url=start_url, trust_mode=trust_mode)
+        ui.show_connection(f"Saved workflow '{wf_name}'. Run anytime with: /run {wf_name}")
+        return
+    if sub == "delete" and len(parts) >= 3:
+        wf_name = parts[2].strip().lower()
+        if memory.delete_workflow(wf_name):
+            ui.show_connection(f"Deleted workflow '{wf_name}'.")
+        else:
+            ui.warn(f"Workflow {wf_name!r} not found.")
+        return
+    ui.warn("Usage: /workflow <save <name> [goal] | list | delete <name>>")
+
+
+def _resolve_resumable_task(
+    memory: MemoryStore,
+    session_task_id: Optional[int],
+    explicit_id: Optional[int] = None,
+) -> Optional[dict[str, object]]:
+    """Locate the target unfinished task for 'continue' / '/resume'."""
+    unfinished_statuses = {"running", "paused", "cancelled", "failed"}
+    if explicit_id is not None:
+        return memory.get_task(explicit_id)
+    if session_task_id is not None:
+        current = memory.get_task(session_task_id)
+        if current is not None and str(current.get("status", "")) in unfinished_statuses:
+            return current
+    return memory.get_latest_resumable_task()
+
+
+def _handle_continue_or_new_task(
+    user_prompt: str,
+    memory: MemoryStore,
+    ui: object,
+    session_task_id: Optional[int],
+) -> tuple[str, Optional[int], str]:
+    """Resolve 'continue' / '/resume' vs starting a brand-new task when an unfinished task exists."""
+    cleaned = user_prompt.strip()
+    lowered = cleaned.lower()
+    unfinished_statuses = {"running", "paused", "cancelled", "failed"}
+
+    if lowered == "continue" or lowered == "/resume" or lowered.startswith("/resume "):
+        explicit_id: Optional[int] = None
+        if lowered.startswith("/resume "):
+            raw_id = cleaned.split(maxsplit=1)[1].strip()
+            if not raw_id.isdigit():
+                ui.warn("Usage: /resume [task_id]  (or simply type 'continue')")  # type: ignore[attr-defined]
+                return "noop", None, ""
+            explicit_id = int(raw_id)
+
+        target = _resolve_resumable_task(memory, session_task_id, explicit_id=explicit_id)
+        if target is None:
+            if explicit_id is not None:
+                ui.warn(f"Task #{explicit_id} was not found in SQLite memory.")  # type: ignore[attr-defined]
+            else:
+                ui.warn("No unfinished task found to continue. Type a new prompt to start a task.")  # type: ignore[attr-defined]
+            return "noop", None, ""
+        return "resume", int(target["id"]), ""
+
+    if session_task_id is not None:
+        unfinished = memory.get_task(session_task_id)
+        if unfinished is not None and str(unfinished.get("status", "")) in unfinished_statuses:
+            tid = int(unfinished["id"])
+            kind, answer = ui.ask_user(  # type: ignore[attr-defined]
+                f"You have an unfinished task (#{tid}: {unfinished['goal']}). What would you like to do?",
+                [
+                    f"Start new task (mark #{tid} abandoned)",
+                    f"Resume unfinished task #{tid}",
+                ],
+            )
+            if kind == "cancel":
+                return "noop", None, ""
+            if answer.startswith("Resume unfinished task"):
+                return "resume", tid, ""
+            memory.abandon_task(tid, reason="Superseded by new user task")
+
+    return "new", None, cleaned
+
+
+def _handle_reason_command(user_prompt: str, settings: Settings, ui: object) -> None:
+    """Handle /reason [on|off] to toggle memory-backed reasoning mode."""
+    parts = user_prompt.split(maxsplit=1)
+    if len(parts) == 1 or not parts[1].strip():
+        settings.reasoning_mode = not settings.reasoning_mode
+    else:
+        arg = parts[1].strip().lower()
+        if arg in {"on", "true"}:
+            settings.reasoning_mode = True
+        elif arg in {"off", "false"}:
+            settings.reasoning_mode = False
+        else:
+            ui.warn("Usage: /reason [on|off]")  # type: ignore[attr-defined]
+            return
+    if settings.reasoning_mode:
+        ui.show_connection(  # type: ignore[attr-defined]
+            "Memory-backed reasoning mode: ON (recalls past lessons & displays reasoning)"
+        )
+    else:
+        ui.show_connection(  # type: ignore[attr-defined]
+            "Memory-backed reasoning mode: OFF (fast/low-token mode)"
+        )
+
+
 def _pick_tab_interactive(
     browser: BrowserController,
     ui: Optional[TerminalUI] = None,
@@ -340,11 +723,26 @@ def main(argv: Optional[list[str]] = None) -> int:
         settings.gemini_model = args.model
     if args.no_alternatives:
         settings.enable_alternative_strategies = False
+    if args.no_reason:
+        settings.reasoning_mode = False
+
+    if args.set_key:
+        entered = getpass.getpass("Enter your GEMINI_API_KEY (hidden): ").strip()
+        if not entered:
+            print("Cancelled: API key cannot be empty.", file=sys.stderr)
+            return 1
+        upsert_env_var(BASE_DIR / ".env", "GEMINI_API_KEY", entered)
+        print(f"Saved GEMINI_API_KEY ({mask_api_key(entered)}) to {BASE_DIR / '.env'}")
+        return 0
 
     if args.check_config:
         return _run_check_config(settings)
 
     with MemoryStore(settings.db_path) as memory:
+        memory.ensure_default_gemini_profile(
+            settings.gemini_model,
+            has_key=has_valid_api_key(settings),
+        )
         if args.set_pref:
             if "=" not in args.set_pref:
                 print("--set-pref must use KEY=VALUE format.", file=sys.stderr)
@@ -393,11 +791,26 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         # Validate LLM provider/key upfront before opening browser when running full agent mode
         if not args.distill_only:
-            try:
-                require_llm_provider(settings)
-            except ConfigError as exc:
-                print(f"\n{exc}", file=sys.stderr)
-                return 1
+            resolved_initial = resolve_profile_providers(settings, memory.list_llm_profiles())
+            if not resolved_initial:
+                if sys.stdin.isatty():
+                    print("\nNo LLM API key is configured yet.")
+                    entered_first = getpass.getpass(
+                        "Enter GEMINI_API_KEY now (hidden, or press Enter to cancel): "
+                    ).strip()
+                    if entered_first:
+                        upsert_env_var(BASE_DIR / ".env", "GEMINI_API_KEY", entered_first)
+                        os.environ["GEMINI_API_KEY"] = entered_first
+                        settings = load_settings()
+                        memory.ensure_default_gemini_profile(settings.gemini_model, has_key=True)
+                        print(f"Saved GEMINI_API_KEY ({mask_api_key(entered_first)}) to .env")
+                        resolved_initial = resolve_profile_providers(settings, memory.list_llm_profiles())
+                if not resolved_initial:
+                    try:
+                        require_llm_provider(settings)
+                    except ConfigError as exc:
+                        print(f"\n{exc}", file=sys.stderr)
+                        return 1
 
         resume_id: Optional[int] = None
         if args.resume is not None:
@@ -460,7 +873,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
                 return 0
 
-            brain = GeminiBrain(settings)
+            brain = GeminiBrain(settings, usage_callback=memory.record_llm_usage)
+            resolved_provs = resolve_profile_providers(settings, memory.list_llm_profiles())
+            if resolved_provs:
+                brain.set_providers(list(resolved_provs))
             safety = SafetyGuard()
             agent = BrowserAgent(
                 settings=settings,
@@ -482,6 +898,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 return 0
 
             ui.show_commands_hint()
+            session_task_id: Optional[int] = None
             while True:
                 try:
                     user_prompt = ui.prompt_user()
@@ -495,6 +912,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if lowered in {"/quit", "/exit", "quit", "exit"}:
                     ui.info("Exiting cleanly. Browser left untouched.")
                     break
+                if lowered in {"/help", "help", "/?"}:
+                    ui.show_help()
+                    continue
                 if lowered == "/tabs":
                     _pick_tab_interactive(browser, ui=ui)
                     continue
@@ -626,7 +1046,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                             apply_speed_profile(reloaded, args.speed)
                         if args.model:
                             reloaded.gemini_model = args.model
-                        new_brain = GeminiBrain(reloaded)
+                        if args.no_alternatives:
+                            reloaded.enable_alternative_strategies = False
+                        if args.no_reason:
+                            reloaded.reasoning_mode = False
+                        new_brain = GeminiBrain(reloaded, usage_callback=memory.record_llm_usage)
+                        reloaded_provs = resolve_profile_providers(reloaded, memory.list_llm_profiles())
+                        if reloaded_provs:
+                            new_brain.set_providers(list(reloaded_provs))
                         settings = reloaded
                         agent.settings = reloaded
                         agent.brain = new_brain
@@ -673,17 +1100,72 @@ def main(argv: Optional[list[str]] = None) -> int:
                     else:
                         ui.warn("Usage: /alternatives <on|off>")
                     continue
+                if lowered == "/reason" or lowered.startswith("/reason "):
+                    _handle_reason_command(user_prompt, settings, ui)
+                    continue
+                if lowered == "/llm" or lowered.startswith("/llm "):
+                    _handle_llm_command(user_prompt, memory, brain, settings, ui)
+                    continue
+                if lowered == "/stats":
+                    _show_llm_stats(memory, ui)
+                    continue
+                if lowered == "/workflow" or lowered.startswith("/workflow "):
+                    _handle_workflow_command(user_prompt, memory, ui)
+                    continue
+                if lowered.startswith("/run"):
+                    parts = user_prompt.split(maxsplit=1)
+                    if len(parts) < 2 or not parts[1].strip():
+                        ui.warn("Usage: /run <workflow_name>")
+                        continue
+                    wf_name = parts[1].strip().lower()
+                    wf = memory.get_workflow(wf_name)
+                    if wf is None:
+                        ui.warn(f"Workflow {wf_name!r} not found. Run /workflow list.")
+                        continue
+                    prev_trust = settings.trust_mode
+                    if wf.get("trust_mode") in VALID_TRUST_MODES:
+                        settings.trust_mode = wf["trust_mode"]  # type: ignore[assignment]
+                    if wf.get("start_url"):
+                        ok_wf_nav, nav_msg = browser.execute_action({"tool": "goto", "url": wf["start_url"]})
+                        if not ok_wf_nav:
+                            ui.warn(f"Workflow start_url navigation warning: {nav_msg}")
+                    try:
+                        res = agent.run(str(wf["goal"]))
+                        if isinstance(res, dict) and res.get("task_id") is not None:
+                            tid_val = int(res["task_id"])
+                            session_task_id = None if res.get("status") == "done" else tid_val
+                    finally:
+                        settings.trust_mode = prev_trust
+                    continue
+
+                action_mode, target_resume_id, effective_prompt = _handle_continue_or_new_task(
+                    user_prompt, memory, ui, session_task_id
+                )
+                if action_mode == "noop":
+                    continue
 
                 try:
-                    agent.run(user_prompt)
+                    if action_mode == "resume" and target_resume_id is not None:
+                        res = agent.run("", resume_task_id=target_resume_id)
+                    else:
+                        res = agent.run(effective_prompt)
+                    if isinstance(res, dict) and res.get("task_id") is not None:
+                        tid_val = int(res["task_id"])
+                        session_task_id = None if res.get("status") == "done" else tid_val
                 except Exception as exc:
+                    latest_tasks = memory.list_tasks(limit=1)
+                    if latest_tasks and latest_tasks[0].get("status") in {"running", "paused", "cancelled", "failed"}:
+                        session_task_id = int(latest_tasks[0]["id"])
                     err_text = str(exc)
                     if "401" in err_text or "UNAUTHENTICATED" in err_text or "API key not valid" in err_text:
                         ui.warn(
                             "Tip: Make sure you saved .env with a valid GEMINI_API_KEY, "
                             "then type /reload (or restart main.py)."
                         )
-                    ui.warn(f"Continuing prompt session after error ({type(exc).__name__}).")
+                    ui.warn(
+                        f"Continuing prompt session after error ({type(exc).__name__}). "
+                        "Type 'continue' to resume from the last checkpoint."
+                    )
 
             return 0
         except KeyboardInterrupt:

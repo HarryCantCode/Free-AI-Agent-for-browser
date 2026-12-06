@@ -6,9 +6,9 @@ import json
 import time
 from typing import Any, Literal, Optional, Protocol
 
-from brain import UserCancelRequested
+from brain import UserCancelRequested, _is_rate_limit_error
 from browser import StaleElementError
-from config import Settings
+from config import Settings, resolve_profile_providers
 from distiller import DistilledElement, PageSnapshot
 from memory import MemoryStore
 from safety import SafetyGuard
@@ -124,6 +124,7 @@ class BrowserAgent:
         step_count: int,
         progress_summary: str,
         elapsed_sec: float,
+        stop_reason: str = "Cancelled by user",
     ) -> dict[str, Any]:
         self.memory.update_task(
             task_id,
@@ -131,10 +132,11 @@ class BrowserAgent:
             current_url=current_url,
             step_count=step_count,
             progress_summary=progress_summary,
+            stop_reason=stop_reason,
         )
         self.ui.warn(
             f"Task #{task_id} cancelled cleanly. Browser left untouched.\n"
-            f"Resume anytime with: python main.py --resume {task_id}"
+            f"Resume anytime by typing 'continue' or: python main.py --resume {task_id}"
         )
         self._print_summary_report(task_id, "cancelled", elapsed_sec, progress_summary)
         return {
@@ -185,6 +187,7 @@ class BrowserAgent:
         except Exception:
             active_url = ""
 
+        resume_anchor: Optional[dict[str, Any]] = None
         if resume_task_id is not None:
             existing = self.memory.get_task(resume_task_id)
             if existing is None:
@@ -193,11 +196,54 @@ class BrowserAgent:
             goal = str(existing["goal"])
             step_count = int(existing["step_count"])
             progress_summary = str(existing["progress_summary"])
+            saved_url = str(existing.get("current_url") or "")
+            saved_stop_reason = str(existing.get("stop_reason") or existing.get("status") or "interrupted")
+            resume_anchor = {
+                "task_id": task_id,
+                "goal": goal,
+                "progress_summary": progress_summary,
+                "last_url": saved_url,
+                "stop_reason": saved_stop_reason,
+                "step_count": step_count,
+            }
             self.memory.update_task(task_id, status="running")
-            self.ui.info(
-                f"Resuming Task #{task_id} (step {step_count}): {goal}\n"
-                f"Last progress: {progress_summary or '(none)'}"
+            banner_line = (
+                f"Resuming Task #{task_id} (step {step_count}) │ Goal: {goal} │ "
+                f"Progress: {progress_summary or '(none)'} │ Stopped: {saved_stop_reason}"
             )
+            if hasattr(self.ui, "show_connection"):
+                self.ui.show_connection(banner_line)  # type: ignore[attr-defined]
+            else:
+                self.ui.info(banner_line)
+
+            # Check if browser drifted to a different URL since the task stopped
+            if (
+                saved_url.startswith(("http://", "https://"))
+                and active_url
+                and active_url.rstrip("/") != saved_url.rstrip("/")
+            ):
+                nav_kind, nav_ans = self.ui.ask_user(
+                    f"Browser is currently at {active_url}, but Task #{task_id} paused at {saved_url}. Navigate back to the saved URL?",
+                    [
+                        f"Navigate back to saved URL ({saved_url})",
+                        "Stay on current tab and continue",
+                    ],
+                )
+                if nav_kind == "cancel":
+                    return self._cancel_task(
+                        task_id,
+                        active_url,
+                        step_count,
+                        progress_summary,
+                        time.monotonic() - start_time,
+                        stop_reason="Resume cancelled by user",
+                    )
+                if nav_ans.startswith("Navigate back"):
+                    ok_nav, nav_detail = self.browser.execute_action({"tool": "goto", "url": saved_url})
+                    if ok_nav:
+                        active_url = saved_url
+                    else:
+                        self.ui.warn(f"Could not navigate to saved URL: {nav_detail}")
         else:
             task_id = self.memory.create_task(
                 goal=goal,
@@ -228,6 +274,7 @@ class BrowserAgent:
         consecutive_action_errors = 0
         consecutive_read_pages = 0
         last_action_desc = ""
+        pending_visual_jpeg: Optional[bytes] = None
 
         def _record_failed_strategy(entry: str) -> None:
             cleaned = (entry or "").strip()[:160]
@@ -508,20 +555,92 @@ class BrowserAgent:
                     val for url_key, val in tab_context_cache.items() if url_key != snapshot.url
                 ][-2:]
 
-                decision = self.brain.decide(
-                    goal=goal,
-                    progress_summary=progress_summary,
-                    recent_actions=recent_actions,
-                    snapshot_text=snapshot.formatted_text,
-                    preferences=preferences,
-                    extra_feedback=pending_feedback,
-                    open_tabs=open_tabs,
-                    task_notes=task_notes,
-                    checklist=[dict(c) for c in checklist] if checklist else None,
-                    other_tabs_context=other_tabs_context or None,
-                    on_status=self.ui.status,
-                    interrupt_check=self._check_esc_cancel,
-                )
+                if (
+                    len(snapshot.elements) == 0
+                    and len(snapshot.visible_text.strip()) < 80
+                    and pending_visual_jpeg is None
+                    and "inspect_visual" not in pending_feedback
+                ):
+                    vis_hint = (
+                        "Note: This page has very little/no DOM text or interactive elements. "
+                        "If it is image- or canvas-heavy, you may call inspect_visual(visual_reason='...') "
+                        "for a one-shot viewport screenshot."
+                    )
+                    pending_feedback = (
+                        f"{pending_feedback}\n{vis_hint}".strip() if pending_feedback else vis_hint
+                    )
+
+                current_visual_jpeg = pending_visual_jpeg
+                pending_visual_jpeg = None
+
+                reasoning_context: Optional[dict[str, Any]] = None
+                if self.settings.reasoning_mode and hasattr(self.memory, "get_reasoning_context"):
+                    reasoning_context = self.memory.get_reasoning_context(
+                        task_id=task_id,
+                        goal=goal,
+                        current_url=snapshot.url,
+                    )
+
+                try:
+                    decision = self.brain.decide(
+                        goal=goal,
+                        progress_summary=progress_summary,
+                        recent_actions=recent_actions,
+                        snapshot_text=snapshot.formatted_text,
+                        preferences=preferences,
+                        extra_feedback=pending_feedback,
+                        open_tabs=open_tabs,
+                        task_notes=task_notes,
+                        checklist=[dict(c) for c in checklist] if checklist else None,
+                        other_tabs_context=other_tabs_context or None,
+                        resume_anchor=resume_anchor,
+                        reasoning_mode=self.settings.reasoning_mode,
+                        reasoning_context=reasoning_context,
+                        visual_jpeg=current_visual_jpeg,
+                        task_id=task_id,
+                        on_status=self.ui.status,
+                        interrupt_check=self._check_esc_cancel,
+                    )
+                except Exception as exc:
+                    if _is_rate_limit_error(exc) and hasattr(self.memory, "list_llm_profiles"):
+                        active_name = getattr(self.brain, "active_provider_name", "")
+                        alt_profiles = [
+                            p
+                            for p in self.memory.list_llm_profiles()
+                            if bool(p.get("verified")) and str(p.get("name")) != active_name
+                        ]
+                        if alt_profiles and hasattr(self.brain, "set_providers"):
+                            opt_labels = [
+                                f"Switch to {p['name']} ({p['provider']}:{p['model']})"
+                                for p in alt_profiles[:4]
+                            ]
+                            sw_kind, sw_choice = self.ui.ask_user(
+                                f"Active LLM ({active_name}) hit persistent 429 quota limits. Switch to another verified LLM profile and continue from checkpoint?",
+                                opt_labels,
+                            )
+                            if sw_kind == "cancel":
+                                return self._cancel_task(
+                                    task_id,
+                                    current_url,
+                                    step_count,
+                                    progress_summary,
+                                    time.monotonic() - start_time,
+                                    stop_reason="Cancelled after 429 quota exhaustion",
+                                )
+                            chosen = next(
+                                (p for p, lbl in zip(alt_profiles, opt_labels) if lbl == sw_choice),
+                                alt_profiles[0],
+                            )
+                            self.memory.set_active_llm_profile(str(chosen["name"]))
+                            new_provs = resolve_profile_providers(
+                                self.settings, self.memory.list_llm_profiles()
+                            )
+                            if new_provs:
+                                self.brain.set_providers(list(new_provs))
+                                self.ui.info(f"Switched active LLM to {chosen['name']}. Continuing from checkpoint...")
+                                skip_stuck_increment = True
+                                continue
+                    raise
                 pending_feedback = ""
 
                 if decision.progress_update:
@@ -535,7 +654,8 @@ class BrowserAgent:
                             self.memory.add_task_note(
                                 task_id, "plan", f"Completed step {item['index']}: {item['text']}"
                             )
-                self.ui.info(f"[AI] {decision.reason}")
+                if self.settings.reasoning_mode:
+                    self.ui.info(f"[AI] {decision.reason}")
 
                 if not decision.actions:
                     pending_feedback = "You returned 0 actions. Please provide an action or call done/ask_user."
@@ -564,12 +684,17 @@ class BrowserAgent:
                         self.memory.record_action(
                             task_id, step_count, current_url, action_dict, decision.reason, "ok"
                         )
+                        if self.settings.reasoning_mode and final_summary:
+                            self.memory.add_task_note(
+                                task_id, "fact", f"Outcome: {final_summary[:220]}"
+                            )
                         self.memory.update_task(
                             task_id,
                             status="done",
                             current_url=current_url,
                             step_count=step_count,
                             progress_summary=final_summary,
+                            stop_reason="",
                         )
                         self._print_summary_report(
                             task_id,
@@ -632,6 +757,108 @@ class BrowserAgent:
                             progress_summary=progress_summary,
                         )
                         continue
+
+                    if tool == "save_note":
+                        nkey = (action_call.note_key or "").strip()
+                        nval = (action_call.note_content or action_call.note or "").strip()
+                        if nkey and nval:
+                            self.memory.save_scratchpad_note(task_id, nkey, nval)
+                            self.ui.info(f"Saved scratchpad note [{nkey}] ({len(nval)} chars)")
+                        self.memory.record_action(
+                            task_id, step_count, current_url, action_dict, decision.reason, "ok"
+                        )
+                        self.memory.update_task(
+                            task_id,
+                            current_url=current_url,
+                            step_count=step_count,
+                            progress_summary=progress_summary,
+                        )
+                        continue
+
+                    if tool == "read_note":
+                        nkey = (action_call.note_key or "").strip()
+                        if nkey:
+                            val = self.memory.read_scratchpad_note(task_id, nkey)
+                            note_out = (
+                                f"Scratchpad [{nkey}]:\n{val}"
+                                if val is not None
+                                else f"Scratchpad note [{nkey}] not found."
+                            )
+                        else:
+                            all_notes = self.memory.list_scratchpad_notes(task_id)
+                            note_out = (
+                                "\n".join(f"- [{k}]: {v}" for k, v in all_notes.items())
+                                if all_notes
+                                else "(Scratchpad is empty)"
+                            )
+                        self.memory.record_action(
+                            task_id, step_count, current_url, action_dict, decision.reason, "ok"
+                        )
+                        self.memory.update_task(
+                            task_id,
+                            current_url=current_url,
+                            step_count=step_count,
+                            progress_summary=progress_summary,
+                        )
+                        pending_feedback = f"Result of read_note({nkey!r}):\n{note_out}"
+                        skip_stuck_increment = True
+                        break
+
+                    if tool == "list_tabs":
+                        tabs_now = self.browser.list_tabs() if hasattr(self.browser, "list_tabs") else []
+                        tab_summary = "\n".join(
+                            f"- [{t.get('index')}] {t.get('title', '(untitled)')} — {t.get('url', '')}"
+                            + (" [ACTIVE]" if t.get("active") else "")
+                            for t in tabs_now
+                        ) or "(no open tabs)"
+                        self.memory.record_action(
+                            task_id, step_count, current_url, action_dict, decision.reason, "ok"
+                        )
+                        self.memory.update_task(
+                            task_id,
+                            current_url=current_url,
+                            step_count=step_count,
+                            progress_summary=progress_summary,
+                        )
+                        pending_feedback = f"Result of list_tabs():\n{tab_summary}"
+                        skip_stuck_increment = True
+                        break
+
+                    if tool == "inspect_visual":
+                        reason_vis = (action_call.visual_reason or decision.reason or "Visual inspection").strip()
+                        capture_fn = getattr(self.browser, "capture_viewport_jpeg", None)
+                        if callable(capture_fn):
+                            try:
+                                pending_visual_jpeg = capture_fn(quality=60)
+                                self.ui.info(f"Captured one-shot viewport JPEG ({len(pending_visual_jpeg)} bytes): {reason_vis}")
+                                self.memory.record_action(
+                                    task_id, step_count, current_url, action_dict, decision.reason, "ok"
+                                )
+                                pending_feedback = (
+                                    f"Attached one-shot compressed viewport screenshot for: {reason_vis}. "
+                                    "Use it for this step to decide your next action."
+                                )
+                            except Exception as exc:
+                                err_v = f"inspect_visual failed: {exc}"
+                                self.ui.warn(err_v)
+                                self.memory.record_action(
+                                    task_id, step_count, current_url, action_dict, decision.reason, "error", err_v
+                                )
+                                pending_feedback = err_v
+                        else:
+                            msg_v = "Browser controller does not support capture_viewport_jpeg."
+                            self.memory.record_action(
+                                task_id, step_count, current_url, action_dict, decision.reason, "error", msg_v
+                            )
+                            pending_feedback = msg_v
+                        self.memory.update_task(
+                            task_id,
+                            current_url=current_url,
+                            step_count=step_count,
+                            progress_summary=progress_summary,
+                        )
+                        skip_stuck_increment = True
+                        break
 
                     if tool == "recall_memory":
                         scope = (action_call.recall_scope or "all").lower()
@@ -1133,16 +1360,18 @@ class BrowserAgent:
                         break
 
             # Max steps reached
+            max_stop = f"Reached MAX_STEPS ({self.settings.max_steps})"
             self.memory.update_task(
                 task_id,
                 status="paused",
                 current_url=current_url,
                 step_count=step_count,
                 progress_summary=progress_summary,
+                stop_reason=max_stop,
             )
             self.ui.warn(
                 f"Reached MAX_STEPS ({self.settings.max_steps}). Task #{task_id} paused.\n"
-                f"Resume with: python main.py --resume {task_id}"
+                f"Resume with 'continue' or: python main.py --resume {task_id}"
             )
             self._print_summary_report(
                 task_id, "paused", time.monotonic() - start_time, progress_summary
@@ -1161,6 +1390,7 @@ class BrowserAgent:
                 step_count,
                 progress_summary,
                 time.monotonic() - start_time,
+                stop_reason="Interrupted by user (ESC/Ctrl+C)",
             )
         except Exception as exc:
             self.memory.update_task(
@@ -1169,6 +1399,7 @@ class BrowserAgent:
                 current_url=current_url,
                 step_count=step_count,
                 progress_summary=progress_summary,
+                stop_reason=f"{type(exc).__name__}: {str(exc)[:240]}",
             )
             self.ui.warn(f"Task #{task_id} stopped due to error: {exc}")
             raise

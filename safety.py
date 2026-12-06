@@ -190,7 +190,21 @@ class SafetyGuard:
         tool = str(action.get("tool", "")).lower()
         page_flags = page_flags or {}
 
-        if tool in {"ask_user", "done", "scroll", "switch_tab", "read_page", "remember", "recall_memory", "scrape", "export_data"}:
+        if tool in {
+            "ask_user",
+            "done",
+            "scroll",
+            "list_tabs",
+            "switch_tab",
+            "read_page",
+            "remember",
+            "recall_memory",
+            "save_note",
+            "read_note",
+            "inspect_visual",
+            "scrape",
+            "export_data",
+        }:
             return SafetyDecision(decision="allow", reason=f"'{tool}' is a safe non-mutating action.")
 
         if page_flags.get("has_captcha"):

@@ -241,6 +241,12 @@ class BrowserController:
         self._pending_dialogs.clear()
         return items
 
+    def capture_viewport_jpeg(self, quality: int = 60) -> bytes:
+        """Capture a compressed JPEG screenshot of the current viewport for on-demand inspect_visual."""
+        page = self.get_active_page()
+        bounded_quality = max(20, min(90, int(quality)))
+        return bytes(page.screenshot(type="jpeg", quality=bounded_quality, full_page=False))
+
     def get_active_page(self) -> Page:
         """Return the currently scoped active page."""
         if self.active_page is None or self.active_page.is_closed():

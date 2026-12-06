@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,6 +69,7 @@ class LLMProviderConfig:
     api_key: str = ""
     base_url: str = ""
     name: str = ""
+    supports_json_mode: bool = True
 
 
 @dataclass
@@ -87,6 +89,7 @@ class Settings:
     max_steps: int = 150
     deep_dom_read: bool = True
     enable_alternative_strategies: bool = True
+    reasoning_mode: bool = True
     max_snapshot_chars: int = 9000
     highlight_ms: int = 100
     action_slow_mo_ms: int = 0
@@ -203,6 +206,10 @@ def load_settings(
         merged.get("ENABLE_ALTERNATIVE_STRATEGIES", "true"),
         "ENABLE_ALTERNATIVE_STRATEGIES",
     )
+    reasoning_mode = _parse_bool(
+        merged.get("REASONING_MODE", merged.get("SHOW_REASONING", "true")),
+        "REASONING_MODE",
+    )
     default_snap_chars = "9000" if deep_dom_read else "5500"
     max_snapshot_chars = _parse_int(
         merged.get("MAX_SNAPSHOT_CHARS", default_snap_chars),
@@ -244,6 +251,7 @@ def load_settings(
         max_steps=max_steps,
         deep_dom_read=deep_dom_read,
         enable_alternative_strategies=enable_alternative_strategies,
+        reasoning_mode=reasoning_mode,
         max_snapshot_chars=max_snapshot_chars,
         highlight_ms=highlight_ms,
         action_slow_mo_ms=action_slow_mo_ms,
@@ -357,6 +365,103 @@ def _build_llm_providers(
                 )
 
     return tuple(providers)
+
+
+def mask_api_key(key: str) -> str:
+    """Mask an API key for safe terminal display (e.g. AIza•••x9Q2)."""
+    cleaned = (key or "").strip()
+    if not cleaned:
+        return "(not set)"
+    if len(cleaned) <= 8:
+        return "••••"
+    return f"{cleaned[:4]}•••{cleaned[-4:]}"
+
+
+def make_profile_env_var(profile_name: str) -> str:
+    """Generate a safe uppercase .env variable name for a profile (e.g. LLM_KEY_GROQ_LLAMA)."""
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", (profile_name or "").strip()).strip("_").upper()
+    return f"LLM_KEY_{slug or 'CUSTOM'}"
+
+
+def upsert_env_var(env_path: Path, key: str, value: str) -> None:
+    """Safely insert or update KEY=VALUE in a .env file without clobbering other lines."""
+    clean_key = key.strip()
+    if not clean_key or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", clean_key):
+        raise ConfigError(f"Invalid environment variable name: {key!r}")
+    clean_val = value.replace("\r", "").replace("\n", "").strip()
+    path = Path(env_path)
+    lines: list[str] = []
+    if path.exists():
+        lines = path.read_text(encoding="utf-8").splitlines()
+
+    prefix = f"{clean_key}="
+    replaced = False
+    new_lines: list[str] = []
+    for line in lines:
+        if line.lstrip().startswith(prefix) and not line.lstrip().startswith("#"):
+            new_lines.append(f"{clean_key}={clean_val}")
+            replaced = True
+        else:
+            new_lines.append(line)
+    if not replaced:
+        new_lines.append(f"{clean_key}={clean_val}")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+
+def resolve_profile_providers(
+    settings: Settings,
+    profiles: list[dict[str, object]],
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> tuple[LLMProviderConfig, ...]:
+    """Resolve SQLite llm_profiles (using env_var pointers) into ordered LLMProviderConfig entries."""
+    source_env: Mapping[str, str] = os.environ if env is None else env
+    resolved: list[LLMProviderConfig] = []
+    seen: set[tuple[str, str, str, str]] = set()
+
+    def _add(cfg: LLMProviderConfig) -> None:
+        key = (cfg.provider, cfg.model, cfg.api_key, cfg.base_url)
+        if key not in seen:
+            seen.add(key)
+            resolved.append(cfg)
+
+    for prof in profiles:
+        prov_type = str(prof.get("provider") or "gemini").strip().lower()
+        model = str(prof.get("model") or "").strip()
+        base_url = str(prof.get("base_url") or "").strip()
+        env_var = str(prof.get("env_var") or "").strip()
+        name = str(prof.get("name") or model).strip()
+        supports_json = bool(prof.get("supports_json_mode", 1))
+        if not model:
+            continue
+
+        api_key = str(source_env.get(env_var, "")).strip() if env_var else ""
+        if env_var == "GEMINI_API_KEY" and not api_key:
+            api_key = settings.gemini_api_key.strip()
+
+        is_ollama = prov_type == "ollama" or "localhost:11434" in base_url or "127.0.0.1:11434" in base_url
+        if is_ollama:
+            api_key = api_key or "ollama"
+        elif not _is_valid_secret(api_key):
+            continue
+
+        normalized_provider = "gemini" if prov_type == "gemini" else "openai_compatible"
+        _add(
+            LLMProviderConfig(
+                provider=normalized_provider,
+                model=model,
+                api_key=api_key,
+                base_url=base_url,
+                name=name,
+                supports_json_mode=supports_json,
+            )
+        )
+
+    for fallback in get_llm_providers(settings):
+        _add(fallback)
+    return tuple(resolved)
 
 
 def get_llm_providers(settings: Settings) -> tuple[LLMProviderConfig, ...]:

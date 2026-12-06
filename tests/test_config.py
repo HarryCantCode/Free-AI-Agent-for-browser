@@ -27,6 +27,7 @@ def test_load_settings_defaults():
     assert settings.post_click_wait_ms == 150
     assert settings.max_steps == 150
     assert settings.deep_dom_read is True
+    assert settings.reasoning_mode is True
     assert settings.max_snapshot_chars == 9000
     assert settings.gemini_api_key == ""
 
@@ -39,12 +40,14 @@ def test_load_settings_overrides():
             "TRUST_MODE": "balanced",
             "CDP_PORT": "9333",
             "MIN_REQUEST_INTERVAL_SEC": "2.5",
+            "REASONING_MODE": "false",
         }
     )
     assert settings.default_browser == "chrome"
     assert settings.trust_mode == "balanced"
     assert settings.cdp_port == 9333
     assert settings.min_request_interval_sec == 2.5
+    assert settings.reasoning_mode is False
     assert has_valid_api_key(settings) is True
     assert require_api_key(settings) == "secret-test-val"
 
@@ -155,3 +158,39 @@ def test_load_settings_builds_multi_provider_failover_chain():
 
     no_alt = load_settings(env={"ENABLE_ALTERNATIVE_STRATEGIES": "false"})
     assert no_alt.enable_alternative_strategies is False
+
+
+def test_key_masking_safe_env_upsert_and_profile_resolution(tmp_path):
+    from config import make_profile_env_var, mask_api_key, resolve_profile_providers, upsert_env_var
+
+    assert mask_api_key("AIzaSySecretKey1234x9Q2") == "AIza•••x9Q2"
+    assert mask_api_key("short") == "••••"
+    assert mask_api_key("") == "(not set)"
+    assert make_profile_env_var("groq-llama 3") == "LLM_KEY_GROQ_LLAMA_3"
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("# My comment\nGEMINI_API_KEY=old_key\nTRUST_MODE=balanced\n", encoding="utf-8")
+    upsert_env_var(env_file, "GEMINI_API_KEY", "new_gemini_key")
+    upsert_env_var(env_file, "LLM_KEY_GROQ_1", "gsk_test_123456")
+    text = env_file.read_text(encoding="utf-8")
+    assert "# My comment" in text
+    assert "GEMINI_API_KEY=new_gemini_key" in text
+    assert "TRUST_MODE=balanced" in text
+    assert "LLM_KEY_GROQ_1=gsk_test_123456" in text
+
+    settings = Settings(gemini_api_key="new_gemini_key")
+    profiles = [
+        {
+            "name": "groq-1",
+            "provider": "groq",
+            "model": "llama-3.3-70b-versatile",
+            "base_url": "https://api.groq.com/openai/v1",
+            "env_var": "LLM_KEY_GROQ_1",
+            "supports_json_mode": 1,
+            "verified": 1,
+            "is_active": 1,
+        }
+    ]
+    resolved = resolve_profile_providers(settings, profiles, env={"LLM_KEY_GROQ_1": "gsk_test_123456"})
+    assert resolved[0].name == "groq-1"
+    assert resolved[0].api_key == "gsk_test_123456"

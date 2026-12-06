@@ -308,11 +308,43 @@ class TerminalUI:
         print(
             "  "
             + self.style.dim(
-                "Commands: /tabs  /read  /a11y  /js  /cdp  /scrape  /data  /memory  /trust  /speed  /reload  /quit"
+                "Commands: /help  continue  /resume  /llm  /stats  /workflow  /run  /tabs  /read  /a11y  /js  /cdp  /scrape  /data  /memory  /trust  /speed  /reason  /reload  /quit"
             )
         )
         print(
-            "  " + self.style.dim("Press ESC (asks [y/n]) or Ctrl+C anytime to stop a running task.")
+            "  " + self.style.dim("Type /help for descriptions of every command. Press ESC (asks [y/n]) or Ctrl+C to stop a task.")
+        )
+
+    def show_help(self) -> None:
+        """Render a clean table describing every interactive CLI command and what it is for."""
+        rows = [
+            ["/help", "Show this list of commands and what each one is for."],
+            ["continue | /resume [id]", "Resume the latest unfinished/failed task (or a specific task ID) from its saved checkpoint."],
+            ["/llm add|list|use|remove", "Manage LLM API profiles (Gemini, Groq, OpenRouter, Ollama, Custom) with smoke tests."],
+            ["/stats", "Show per-LLM token usage, call counts, 429 rate limits, and average latency."],
+            ["/workflow save|list|delete", "Save, list, or delete reusable task shortcuts in SQLite."],
+            ["/run <name>", "Run a saved workflow shortcut immediately."],
+            ["/tabs", "List all open browser tabs and pick which tab to control."],
+            ["/read", "Print the current page's deep DOM snapshot (text + numbered controls)."],
+            ["/a11y", "Print the live Chrome DevTools Protocol (CDP) Accessibility Tree."],
+            ["/js <script>", "Execute JavaScript directly in the active tab and print the JSON result."],
+            ["/cdp <Method> [json]", "Send a raw Chrome DevTools Protocol (CDP) command to the active tab."],
+            ["/scrape [mode] [fmt] [file]", "Scrape tables/cards/links from the page and export CSV/JSON/MD to exports/."],
+            ["/data [task_id] [limit]", "Retrieve and view previously scraped records stored in SQLite."],
+            ["/memory [query] | /recall", "Search or recall saved notes, preferences, recent tasks, and scraped data."],
+            ["/trust <mode>", "Switch safety trust mode: strict, balanced, readonly, or turbo."],
+            ["/speed <profile>", "Switch execution pacing profile: fast, normal, or careful."],
+            ["/alternatives <on|off>", "Toggle automatic blocker recovery & alternative strategies when stuck."],
+            ["/reason [on|off]", "Toggle memory-backed reasoning mode (recalls past lessons & shows reasoning; off = fast/low-token)."],
+            ["/reload", "Reload .env settings and refresh active LLM keys/providers without restarting."],
+            ["/quit | /exit", "Exit the CLI cleanly while leaving your browser window open."],
+        ]
+        print()
+        print(render_divider("? Interactive Command Reference", width=self.width, style=self.style))
+        print(render_table(["Command", "What it is for"], rows, accent="cyan", style=self.style))
+        print(
+            "  "
+            + self.style.dim("Tip: Type any normal sentence to run a browser task. Press ESC (asks [y/n]) or Ctrl+C to cancel.")
         )
 
     def prompt_user(self) -> str:

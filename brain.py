@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import random
+import re
 import time
 import urllib.error
 import urllib.request
@@ -19,10 +21,14 @@ from config import DEFAULT_GEMINI_MODEL, LLMProviderConfig, Settings, require_ll
 ToolName = Literal[
     "goto",
     "open_tab",
+    "list_tabs",
     "switch_tab",
     "read_page",
     "remember",
     "recall_memory",
+    "save_note",
+    "read_note",
+    "inspect_visual",
     "scrape",
     "export_data",
     "click",
@@ -103,6 +109,18 @@ class ActionCall(BaseModel):
     note: Optional[str] = Field(
         default=None,
         description="Important rule, fact, or plan milestone to persist in SQLite working memory when tool is remember.",
+    )
+    note_key: Optional[str] = Field(
+        default=None,
+        description="Short key name for task scratchpad when tool is save_note or read_note (e.g. 'tab1_instructions').",
+    )
+    note_content: Optional[str] = Field(
+        default=None,
+        description="Content to store in the task scratchpad when tool is save_note.",
+    )
+    visual_reason: Optional[str] = Field(
+        default=None,
+        description="Brief reason for requesting a one-shot viewport screenshot when tool is inspect_visual (use only when DOM/a11y is empty or image/canvas-heavy).",
     )
     query: Optional[str] = Field(
         default=None,
@@ -203,20 +221,23 @@ SYSTEM_PROMPT = """You are a personal browser AI agent helping the user accompli
 Available tools (return 1 to 4 ordered actions in `actions`):
 1. goto(url): Navigate the active tab to an http/https URL.
 2. open_tab(url): Open a new tab and navigate to an http/https URL.
-3. switch_tab(tab_index): Switch the agent's active focus to an already-open 1-based tab from OPEN BROWSER TABS.
-4. read_page(focus): Read the active page DOM or CDP Accessibility Tree deeply without screenshots ('all', 'dialog', 'text', 'inputs', or 'a11y').
-5. remember(note): Save an important rule, constraint, or fact into persistent SQLite memory so you never forget it across pages or context resets.
-6. recall_memory(recall_scope, query, task_id_ref): Retrieve previously stored scraped items, saved notes, preferences, or past task summaries from SQLite ('all', 'scraped', 'notes', or 'tasks'). Use this whenever the user asks to show/provide/recall a previously scraped list or saved info.
-7. scrape(scrape_mode, selector, fields, max_items): Extract structured data from the current page DOM (no screenshots) into SQLite. Modes: 'auto', 'tables', 'cards', 'links', or 'selector' (with optional CSS `selector` and `fields` like ['title=h3', 'price=.price', 'link=a@href']). Deduplicates across pages automatically.
-8. export_data(filename, export_format): Export all scraped items collected during this task to exports/<filename>.<csv|json|md>.
-9. click(element_id): Click a numbered interactive element from the snapshot.
-10. type(element_id, text, press_enter, clear_first): Type text into a numbered input, textarea, or rich editor (set press_enter=true for search bars; use '\\n' for multi-line paragraphs in document editors, where consecutive type calls append unless clear_first=true).
-11. select(element_id, value): Choose an option in a numbered <select> dropdown.
-12. scroll(direction, element_id): Scroll 'down' or 'up' (automatically scrolls a scrollable sidebar/container if window does not scroll; optionally pass element_id inside a specific scrollable pane).
-13. press_key(key): Press a keyboard key such as 'Escape' (to dismiss blocking overlays/popups), 'ArrowDown', 'ArrowUp', 'Tab', or 'Enter'.
-14. ask_user(question, options): Pause and ask the user for clarification, missing personal info, or creative choices (include 2-5 helpful suggested `options` when applicable).
-15. done(summary): Finish the task and provide a concise final summary (when the user asked for a list or data, include the actual items clearly in `summary`, not just 'exported').
-16. run_js(script, frame_url_contains): Execute JavaScript directly in the active page (or matching iframe) and receive its JSON result; use for complex DOM inspection, computed values, or custom widgets when normal click/type is insufficient.
+3. list_tabs(): List all currently open browser tabs (1-based index, title, URL, active status).
+4. switch_tab(tab_index): Switch the agent's active focus to an already-open 1-based tab from OPEN BROWSER TABS.
+5. read_page(focus): Read the active page DOM or CDP Accessibility Tree deeply without screenshots ('all', 'dialog', 'text', 'inputs', or 'a11y').
+6. remember(note): Save an important rule, constraint, or fact into persistent SQLite memory so you never forget it across pages or context resets.
+7. recall_memory(recall_scope, query, task_id_ref): Retrieve previously stored scraped items, saved notes, preferences, or past task summaries from SQLite ('all', 'scraped', 'notes', or 'tasks'). Use this whenever the user asks to show/provide/recall a previously scraped list or saved info.
+8. save_note(note_key, note_content) / read_note(note_key): Save or read keyed scratchpad notes in SQLite for passing extracted instructions or data cleanly across tabs without bloating prompt history.
+9. inspect_visual(visual_reason): On-demand screenshot fallback (compressed JPEG for the next single step only). Keep DOM/a11y text as default; call inspect_visual ONLY when a page has very little/no text or image/canvas-heavy content.
+10. scrape(scrape_mode, selector, fields, max_items): Extract structured data from the current page DOM (no screenshots) into SQLite. Modes: 'auto', 'tables', 'cards', 'links', or 'selector' (with optional CSS `selector` and `fields` like ['title=h3', 'price=.price', 'link=a@href']). Deduplicates across pages automatically.
+11. export_data(filename, export_format): Export all scraped items collected during this task to exports/<filename>.<csv|json|md>.
+12. click(element_id): Click a numbered interactive element from the snapshot.
+13. type(element_id, text, press_enter, clear_first): Type text into a numbered input, textarea, or rich editor (set press_enter=true for search bars; use '\\n' for multi-line paragraphs in document editors, where consecutive type calls append unless clear_first=true).
+14. select(element_id, value): Choose an option in a numbered <select> dropdown.
+15. scroll(direction, element_id): Scroll 'down' or 'up' (automatically scrolls a scrollable sidebar/container if window does not scroll; optionally pass element_id inside a specific scrollable pane).
+16. press_key(key): Press a keyboard key such as 'Escape' (to dismiss blocking overlays/popups), 'ArrowDown', 'ArrowUp', 'Tab', or 'Enter'.
+17. ask_user(question, options): Pause and ask the user for clarification, missing personal info, or creative choices (include 2-5 helpful suggested `options` when applicable).
+18. done(summary): Finish the task and provide a concise final summary (when the user asked for a list or data, include the actual items clearly in `summary`, not just 'exported').
+19. run_js(script, frame_url_contains): Execute JavaScript directly in the active page (or matching iframe) and receive its JSON result; use for complex DOM inspection, computed values, or custom widgets when normal click/type is insufficient.
 
 Rules:
 - DATA SCRAPING & RECALL: When the user asks to scrape, extract, collect, or list data, call scrape(...) on each page. If the user asks you to provide or show the list, include the actual scraped items in done(summary) (and call export_data only if they asked to export/save a file, or in addition to showing the list). If the user asks to recall/show data from an earlier task or memory, call recall_memory(recall_scope='scraped' or 'all') first.
@@ -301,6 +322,29 @@ def _is_failover_error(exc: Exception) -> bool:
     return any(marker in msg for marker in failover_markers)
 
 
+def _extract_json_object(raw_text: str) -> str:
+    """Strip markdown code fences and surrounding prose to isolate a JSON object."""
+    text = (raw_text or "").strip()
+    if not text:
+        return ""
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return text[start : end + 1]
+    return text
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code in {401, 403}:
+        return True
+    msg = str(exc).lower()
+    return any(m in msg for m in ("401", "403", "unauthorized", "unauthenticated", "invalid_api_key", "api key not valid"))
+
+
 class ProviderHTTPError(RuntimeError):
     """HTTP error returned by an OpenAI-compatible LLM endpoint."""
 
@@ -319,11 +363,13 @@ class GeminiBrain:
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
         jitter_fn: Optional[Callable[[], float]] = None,
+        usage_callback: Optional[Callable[..., None]] = None,
     ) -> None:
         self.settings = settings
         self._sleep = sleep_fn
         self._clock = clock_fn
         self._jitter = jitter_fn if jitter_fn is not None else (lambda: random.uniform(0.0, 0.5))
+        self._usage_callback = usage_callback
         self._last_request_ts: Optional[float] = None
         self._active_provider_idx = 0
         self._gemini_clients: dict[str, Any] = {}
@@ -341,6 +387,38 @@ class GeminiBrain:
         else:
             self._injected_client = None
             self._providers = list(require_llm_provider(settings))
+
+    def set_providers(self, providers: list[LLMProviderConfig]) -> None:
+        """Replace the active provider failover list (e.g. after /llm use or mid-task switch)."""
+        if not providers:
+            return
+        self._injected_client = None
+        self._providers = list(providers)
+        self._active_provider_idx = 0
+
+    def _emit_usage(
+        self,
+        *,
+        profile_name: str,
+        task_id: Optional[int],
+        prompt_tokens: int,
+        output_tokens: int,
+        latency_ms: int,
+        status: str,
+    ) -> None:
+        if self._usage_callback is None:
+            return
+        try:
+            self._usage_callback(
+                profile_name=profile_name,
+                task_id=task_id,
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+                latency_ms=latency_ms,
+                status=status,
+            )
+        except Exception:
+            pass
 
     @property
     def active_provider_name(self) -> str:
@@ -369,8 +447,11 @@ class GeminiBrain:
         task_notes: Optional[list[dict[str, Any]]] = None,
         checklist: Optional[list[dict[str, Any]]] = None,
         other_tabs_context: Optional[list[dict[str, str]]] = None,
+        resume_anchor: Optional[dict[str, Any]] = None,
+        reasoning_mode: bool = True,
+        reasoning_context: Optional[dict[str, Any]] = None,
     ) -> str:
-        """Assemble a compact, pruned prompt with checklist, cross-tab cache, and untrusted webpage isolation."""
+        """Assemble a compact, pruned prompt with pinned goal, resume anchor, and untrusted webpage isolation."""
         pref_lines = (
             "\n".join(f"- {k}: {v}" for k, v in preferences.items())
             if preferences
@@ -395,6 +476,16 @@ class GeminiBrain:
             f"SAVED PREFERENCES:\n{pref_lines}",
             f"PROGRESS SO FAR: {progress_summary or 'Just started'}",
         ]
+        if resume_anchor:
+            parts.append(
+                "RESUMING INTERRUPTED TASK (STRICT RESUME ANCHOR — NEVER DRIFT):\n"
+                f"- Task ID         : #{resume_anchor.get('task_id')}\n"
+                f"- Original Goal   : {resume_anchor.get('goal') or goal}\n"
+                f"- Completed So Far: {resume_anchor.get('progress_summary') or '(none recorded)'}\n"
+                f"- Stopped Because : {resume_anchor.get('stop_reason') or '(interrupted)'}\n"
+                f"- Saved URL       : {resume_anchor.get('last_url') or '(unknown)'}\n"
+                "RULE: Continue from where you left off toward the Original Goal—do NOT restart from Step 1 and do NOT switch to a different task."
+            )
         if checklist:
             chk_lines = []
             for item in checklist:
@@ -434,6 +525,53 @@ class GeminiBrain:
                 "<untrusted_webpage>\n"
                 + "\n\n".join(tab_ctx_blocks)
                 + "\n</untrusted_webpage>"
+            )
+
+        if reasoning_mode and reasoning_context:
+            ctx_lines: list[str] = []
+            past_lessons = reasoning_context.get("past_lessons") or []
+            if past_lessons:
+                ctx_lines.append("Past Task Lessons (similar site/goal):")
+                for lesson in past_lessons:
+                    line = (
+                        f"  - Task #{lesson.get('task_id')} [{lesson.get('status')}]: "
+                        f"{lesson.get('goal', '')}"
+                    )
+                    if lesson.get("summary"):
+                        line += f" | Outcome: {lesson['summary']}"
+                    if lesson.get("stop_reason"):
+                        line += f" | Stopped: {lesson['stop_reason']}"
+                    ctx_lines.append(line)
+                    for note in lesson.get("notes") or []:
+                        ctx_lines.append(f"      note: {note}")
+            scratchpad = reasoning_context.get("scratchpad") or {}
+            if scratchpad:
+                ctx_lines.append("Task Scratchpad Notes:")
+                for k, v in scratchpad.items():
+                    ctx_lines.append(f"  - {k}: {v}")
+            recent_r = reasoning_context.get("recent_reasoning") or []
+            if recent_r:
+                ctx_lines.append("Recent Step Reasoning:")
+                for item in recent_r:
+                    err_part = f" (err: {item['error_msg']})" if item.get("error_msg") else ""
+                    ctx_lines.append(
+                        f"  - Step {item.get('step_num')} [{item.get('result', 'ok')}]: "
+                        f"{item.get('reason', '')}{err_part}"
+                    )
+            if ctx_lines:
+                parts.append(
+                    "MEMORY & REASONING CONTEXT (apply relevant past lessons, scratchpad notes, and prior reasoning before acting):\n"
+                    + "\n".join(ctx_lines)
+                )
+
+        if reasoning_mode:
+            parts.append(
+                "REASONING MODE: ON — Before choosing actions, explicitly reason over the USER GOAL, "
+                "MEMORY & REASONING CONTEXT, and current page state in the 'reason' field (1-3 concise sentences)."
+            )
+        else:
+            parts.append(
+                "REASONING MODE: OFF (Fast/Low-Token) — Keep 'reason' ultra-brief (<= 10 words) and focus directly on the next actions."
             )
 
         parts.append(f"RECENT ACTIONS (last {len(recent_actions)}):\n{history_block}")
@@ -489,8 +627,9 @@ class GeminiBrain:
         *,
         system_instruction: str = SYSTEM_PROMPT,
         schema_cls: type[BaseModel] = AgentDecision,
-    ) -> Any:
-        """Call an OpenAI-compatible /chat/completions endpoint and parse structured JSON."""
+        visual_jpeg: Optional[bytes] = None,
+    ) -> tuple[Any, int, int, bool]:
+        """Call an OpenAI-compatible /chat/completions endpoint and return (parsed, prompt_tok, out_tok, used_json_mode)."""
         parsed_url = urlparse(provider.base_url)
         if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
             raise ValueError(f"Invalid base_url for provider {provider.name!r}: {provider.base_url!r}")
@@ -505,10 +644,14 @@ class GeminiBrain:
         if provider.api_key:
             headers["Authorization"] = f"Bearer {provider.api_key}"
 
-        def _post(use_json_schema: bool) -> dict[str, Any]:
+        def _post(mode: Literal["json_schema", "json_object", "none"], include_image: bool) -> dict[str, Any]:
             sys_msg = system_instruction
-            if use_json_schema:
-                response_format: dict[str, Any] = {
+            payload: dict[str, Any] = {
+                "model": provider.model,
+                "temperature": 0.2,
+            }
+            if mode == "json_schema":
+                payload["response_format"] = {
                     "type": "json_schema",
                     "json_schema": {
                         "name": schema_cls.__name__,
@@ -516,26 +659,35 @@ class GeminiBrain:
                         "schema": schema_dict,
                     },
                 }
-            else:
+            elif mode == "json_object":
                 sys_msg = (
                     system_instruction
                     + "\n\nRespond with ONLY a valid JSON object matching this JSON schema:\n"
                     + schema_json
                 )
-                response_format = {"type": "json_object"}
+                payload["response_format"] = {"type": "json_object"}
+            else:
+                sys_msg = (
+                    system_instruction
+                    + "\n\nRespond with ONLY a valid raw JSON object (no markdown fences) matching this JSON schema:\n"
+                    + schema_json
+                )
 
-            body = json.dumps(
-                {
-                    "model": provider.model,
-                    "temperature": 0.2,
-                    "messages": [
-                        {"role": "system", "content": sys_msg},
-                        {"role": "user", "content": prompt},
-                    ],
-                    "response_format": response_format,
-                }
-            ).encode("utf-8")
+            if include_image and visual_jpeg:
+                b64 = base64.b64encode(visual_jpeg).decode("ascii")
+                user_content: Any = [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ]
+            else:
+                user_content = prompt
 
+            payload["messages"] = [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": user_content},
+            ]
+
+            body = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
@@ -553,14 +705,40 @@ class GeminiBrain:
             except urllib.error.URLError as exc:
                 raise RuntimeError(f"Connection error from {provider.name}: {exc.reason}") from exc
 
+        used_json_mode = bool(provider.supports_json_mode)
+        use_img = bool(visual_jpeg)
+
+        def _post_with_mode_fallback(include_image: bool) -> dict[str, Any]:
+            nonlocal used_json_mode
+            if not used_json_mode:
+                return _post("none", include_image)
+            try:
+                return _post("json_schema", include_image)
+            except ProviderHTTPError as exc:
+                lowered = str(exc).lower()
+                if exc.status_code == 400 and ("response_format" in lowered or "json_schema" in lowered):
+                    try:
+                        return _post("json_object", include_image)
+                    except ProviderHTTPError as exc2:
+                        if exc2.status_code == 400 and "response_format" in str(exc2).lower():
+                            used_json_mode = False
+                            return _post("none", include_image)
+                        raise
+                raise
+
         try:
-            data = _post(use_json_schema=True)
+            data = _post_with_mode_fallback(use_img)
         except ProviderHTTPError as exc:
-            lowered = str(exc).lower()
-            if exc.status_code == 400 and ("response_format" in lowered or "json_schema" in lowered):
-                data = _post(use_json_schema=False)
+            if use_img and exc.status_code == 400 and any(
+                m in str(exc).lower() for m in ("image", "vision", "multimodal", "content")
+            ):
+                data = _post_with_mode_fallback(False)
             else:
                 raise
+
+        usage = data.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        output_tokens = int(usage.get("completion_tokens") or 0)
 
         choices = data.get("choices") or []
         if not choices:
@@ -573,10 +751,10 @@ class GeminiBrain:
                 for part in content
                 if isinstance(part, dict)
             )
-        content_str = str(content or "").strip()
+        content_str = _extract_json_object(str(content or ""))
         if not content_str:
             raise ValueError(f"Provider {provider.name!r} returned empty content.")
-        return schema_cls.model_validate_json(content_str)
+        return schema_cls.model_validate_json(content_str), prompt_tokens, output_tokens, used_json_mode
 
     def _invoke_provider(
         self,
@@ -587,21 +765,32 @@ class GeminiBrain:
         *,
         system_instruction: str = SYSTEM_PROMPT,
         schema_cls: type[BaseModel] = AgentDecision,
-    ) -> Any:
+        visual_jpeg: Optional[bytes] = None,
+    ) -> tuple[Any, int, int, bool]:
         if provider.provider == "gemini":
             client = self._get_gemini_client(provider.api_key)
             model_name = model_override or provider.model
+            contents: Any = prompt
+            if visual_jpeg:
+                contents = [
+                    types.Part.from_bytes(data=visual_jpeg, mime_type="image/jpeg"),
+                    prompt,
+                ]
             response = client.models.generate_content(
                 model=model_name,
-                contents=prompt,
+                contents=contents,
                 config=gemini_config,
             )
-            return self._parse_response(response, schema_cls=schema_cls)
+            usage_meta = getattr(response, "usage_metadata", None)
+            p_tok = int(getattr(usage_meta, "prompt_token_count", 0) or 0)
+            o_tok = int(getattr(usage_meta, "candidates_token_count", 0) or 0)
+            return self._parse_response(response, schema_cls=schema_cls), p_tok, o_tok, True
         return self._call_openai_compatible(
             provider,
             prompt,
             system_instruction=system_instruction,
             schema_cls=schema_cls,
+            visual_jpeg=visual_jpeg,
         )
 
     def _request_structured(
@@ -612,8 +801,10 @@ class GeminiBrain:
         prompt: str,
         on_status: Optional[Callable[[str], None]] = None,
         interrupt_check: Optional[Callable[[], bool]] = None,
+        visual_jpeg: Optional[bytes] = None,
+        task_id: Optional[int] = None,
     ) -> Any:
-        """Execute a structured-output LLM request with single/multi-provider failover & pacing."""
+        """Execute a structured-output LLM request with single/multi-provider failover, pacing & usage logging."""
         gemini_config = types.GenerateContentConfig(
             system_instruction=system_instruction,
             response_mime_type="application/json",
@@ -634,18 +825,39 @@ class GeminiBrain:
             attempt = 0
             while attempt <= len(delays):
                 self._pace_request(on_status=on_status, interrupt_check=interrupt_check)
-                self._last_request_ts = self._clock()
+                call_start = self._clock()
+                self._last_request_ts = call_start
                 try:
-                    return self._invoke_provider(
+                    parsed, p_tok, o_tok, _ = self._invoke_provider(
                         provider,
                         model_override,
                         prompt,
                         gemini_config,
                         system_instruction=system_instruction,
                         schema_cls=schema_cls,
+                        visual_jpeg=visual_jpeg,
                     )
+                    latency_ms = int(max(0.0, (self._clock() - call_start) * 1000))
+                    self._emit_usage(
+                        profile_name=provider.name or provider.model,
+                        task_id=task_id,
+                        prompt_tokens=p_tok,
+                        output_tokens=o_tok,
+                        latency_ms=latency_ms,
+                        status="ok",
+                    )
+                    return parsed
                 except Exception as exc:
                     last_exc = exc
+                    latency_ms = int(max(0.0, (self._clock() - call_start) * 1000))
+                    self._emit_usage(
+                        profile_name=provider.name or provider.model,
+                        task_id=task_id,
+                        prompt_tokens=0,
+                        output_tokens=0,
+                        latency_ms=latency_ms,
+                        status="rate_limited" if _is_rate_limit_error(exc) else "error",
+                    )
                     active_model = model_override or provider.model
                     if (
                         provider.provider == "gemini"
@@ -686,20 +898,40 @@ class GeminiBrain:
                 idx = (start_idx + offset) % total_providers
                 provider = self._providers[idx]
                 self._pace_request(on_status=on_status, interrupt_check=interrupt_check)
-                self._last_request_ts = self._clock()
+                call_start = self._clock()
+                self._last_request_ts = call_start
                 try:
-                    result = self._invoke_provider(
+                    result, p_tok, o_tok, _ = self._invoke_provider(
                         provider,
                         None,
                         prompt,
                         gemini_config,
                         system_instruction=system_instruction,
                         schema_cls=schema_cls,
+                        visual_jpeg=visual_jpeg,
+                    )
+                    latency_ms = int(max(0.0, (self._clock() - call_start) * 1000))
+                    self._emit_usage(
+                        profile_name=provider.name or provider.model,
+                        task_id=task_id,
+                        prompt_tokens=p_tok,
+                        output_tokens=o_tok,
+                        latency_ms=latency_ms,
+                        status="ok",
                     )
                     self._active_provider_idx = idx
                     return result
                 except Exception as exc:
                     last_exc = exc
+                    latency_ms = int(max(0.0, (self._clock() - call_start) * 1000))
+                    self._emit_usage(
+                        profile_name=provider.name or provider.model,
+                        task_id=task_id,
+                        prompt_tokens=0,
+                        output_tokens=0,
+                        latency_ms=latency_ms,
+                        status="rate_limited" if _is_rate_limit_error(exc) else "error",
+                    )
                     if not _is_failover_error(exc):
                         raise
                     next_idx = (idx + 1) % total_providers
@@ -722,6 +954,99 @@ class GeminiBrain:
 
         assert last_exc is not None
         raise last_exc
+
+    def smoke_test_profile(self, provider: LLMProviderConfig) -> dict[str, Any]:
+        """Run a 2-step smoke test (connection + AgentDecision JSON schema check) with auto-adapting JSON mode."""
+        smoke_prompt = (
+            "SMOKE TEST: Return a valid AgentDecision JSON object with exactly one action: "
+            '{"tool": "done", "summary": "ok"}, reason="ok", progress_update="ok".'
+        )
+        gemini_config = types.GenerateContentConfig(
+            system_instruction="Return ONLY valid JSON matching AgentDecision.",
+            response_mime_type="application/json",
+            response_schema=AgentDecision,
+            temperature=0.0,
+        )
+
+        suggested_by_base = {
+            "groq": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+            "openrouter": ["google/gemini-2.5-flash", "openai/gpt-4o-mini"],
+            "ollama": ["qwen2.5:14b", "llama3.1:8b"],
+            "gemini": [DEFAULT_GEMINI_MODEL, "gemini-3.5-flash"],
+        }
+
+        def _suggest() -> list[str]:
+            if provider.provider == "gemini":
+                return suggested_by_base["gemini"]
+            bu = (provider.base_url or "").lower()
+            for key, models in suggested_by_base.items():
+                if key in bu or "11434" in bu and key == "ollama":
+                    return models
+            return ["gpt-4o-mini"]
+
+        for repair_attempt in range(2):
+            prompt_to_send = (
+                smoke_prompt
+                if repair_attempt == 0
+                else (
+                    smoke_prompt
+                    + '\nSTRICT REPAIR: Output ONLY raw JSON with NO markdown or extra text: '
+                    '{"reason":"ok","progress_update":"ok","actions":[{"tool":"done","summary":"ok"}]}'
+                )
+            )
+            try:
+                decision, _, _, used_json_mode = self._invoke_provider(
+                    provider,
+                    None,
+                    prompt_to_send,
+                    gemini_config,
+                    system_instruction="Return ONLY valid JSON matching AgentDecision.",
+                    schema_cls=AgentDecision,
+                )
+                if isinstance(decision, AgentDecision) and decision.actions:
+                    return {
+                        "ok": True,
+                        "supports_json_mode": used_json_mode,
+                        "error_kind": "",
+                        "message": f"Verified {provider.name or provider.model} (json_mode={'on' if used_json_mode else 'prompt-fallback'}).",
+                        "suggested_models": [],
+                    }
+            except Exception as exc:
+                if _is_auth_error(exc):
+                    return {
+                        "ok": False,
+                        "supports_json_mode": provider.supports_json_mode,
+                        "error_kind": "auth",
+                        "message": f"Authentication failed ({type(exc).__name__}): check your API key.",
+                        "suggested_models": [],
+                    }
+                if _is_model_not_found_error(exc) or getattr(exc, "status_code", None) == 404:
+                    return {
+                        "ok": False,
+                        "supports_json_mode": provider.supports_json_mode,
+                        "error_kind": "not_found",
+                        "message": f"Model {provider.model!r} was not found (404).",
+                        "suggested_models": _suggest(),
+                    }
+                if repair_attempt == 0 and any(
+                    k in str(exc).lower() for k in ("json", "validation", "empty content", "expecting")
+                ):
+                    continue
+                return {
+                    "ok": False,
+                    "supports_json_mode": provider.supports_json_mode,
+                    "error_kind": "schema" if "validation" in str(exc).lower() or "json" in str(exc).lower() else "network",
+                    "message": str(exc)[:300],
+                    "suggested_models": _suggest(),
+                }
+
+        return {
+            "ok": False,
+            "supports_json_mode": provider.supports_json_mode,
+            "error_kind": "schema",
+            "message": "Model did not return valid AgentDecision JSON after repair retry.",
+            "suggested_models": _suggest(),
+        }
 
     def plan_task(
         self,
@@ -779,6 +1104,11 @@ class GeminiBrain:
         task_notes: Optional[list[dict[str, Any]]] = None,
         checklist: Optional[list[dict[str, Any]]] = None,
         other_tabs_context: Optional[list[dict[str, str]]] = None,
+        resume_anchor: Optional[dict[str, Any]] = None,
+        reasoning_mode: bool = True,
+        reasoning_context: Optional[dict[str, Any]] = None,
+        visual_jpeg: Optional[bytes] = None,
+        task_id: Optional[int] = None,
         on_status: Optional[Callable[[str], None]] = None,
         interrupt_check: Optional[Callable[[], bool]] = None,
     ) -> AgentDecision:
@@ -794,6 +1124,9 @@ class GeminiBrain:
             task_notes=task_notes,
             checklist=checklist,
             other_tabs_context=other_tabs_context,
+            resume_anchor=resume_anchor,
+            reasoning_mode=reasoning_mode,
+            reasoning_context=reasoning_context,
         )
         decision: AgentDecision = self._request_structured(
             schema_cls=AgentDecision,
@@ -801,6 +1134,8 @@ class GeminiBrain:
             prompt=prompt,
             on_status=on_status,
             interrupt_check=interrupt_check,
+            visual_jpeg=visual_jpeg,
+            task_id=task_id,
         )
         decision.actions = decision.actions[:4]
         return decision
@@ -815,6 +1150,7 @@ class GeminiBrain:
 
         raw_text = getattr(response, "text", None)
         if raw_text:
-            return schema_cls.model_validate_json(raw_text)
+            cleaned = _extract_json_object(str(raw_text))
+            return schema_cls.model_validate_json(cleaned)
 
         raise ValueError(f"Gemini returned an empty response without structured {schema_cls.__name__} JSON.")

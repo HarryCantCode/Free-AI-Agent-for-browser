@@ -129,3 +129,18 @@ def test_render_table_and_task_summary_with_markdown_table(capsys):
     assert "┌" in out and "└" in out
     assert "Mechanical" in out and "$89" in out
     assert "Wireless Mouse" in out and "$49" in out
+
+
+def test_terminal_ui_show_help(capsys):
+    ui = TerminalUI(color=False, width=68)
+    ui.show_help()
+    out = capsys.readouterr().out
+    assert "Interactive Command Reference" in out
+    assert "/help" in out
+    assert "/llm add|list|use|remove" in out
+    assert "/stats" in out
+    assert "/workflow save|list|delete" in out
+    assert "/run <name>" in out
+    assert "/trust <mode>" in out
+    assert "/reason [on|off]" in out
+    assert "continue | /resume [id]" in out
