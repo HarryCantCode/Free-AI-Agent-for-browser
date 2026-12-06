@@ -354,3 +354,38 @@ def test_browser_scrolls_sidebar_container_and_press_key_escape():
 
         browser.close()
 
+
+def test_browser_captures_native_js_confirm_dialog_without_hanging():
+    from playwright.sync_api import sync_playwright
+    from distiller import PageDistiller
+
+    html = """
+    <!doctype html>
+    <html>
+    <body>
+      <button id="del_btn" type="button" onclick="window.__ans = confirm('Install this add-on?')">Trigger Confirm</button>
+    </body>
+    </html>
+    """
+    settings = Settings(highlight_ms=0, post_click_wait_ms=0, trust_mode="balanced")
+    distiller = PageDistiller()
+    with sync_playwright() as p:
+        browser = p.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+
+        controller = BrowserController(settings)
+        controller.active_page = page
+        snap = distiller.distill(page)
+        btn = next(el for el in snap.elements if el.label == "Trigger Confirm")
+
+        ok, detail = controller.execute_action({"tool": "click", "element_id": btn.id})
+        assert ok is True, detail
+        dialogs = controller.pop_dialogs()
+        assert len(dialogs) == 1
+        assert dialogs[0]["type"] == "confirm"
+        assert "Install this add-on?" in dialogs[0]["message"]
+        assert dialogs[0]["action"] == "dismissed"
+
+        browser.close()
+

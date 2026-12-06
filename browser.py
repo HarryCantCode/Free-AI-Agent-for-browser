@@ -66,6 +66,8 @@ class BrowserController:
         self._cdp_endpoint: str = ""
         self.active_page: Optional[Page] = None
         self.allowed_pages: list[Page] = []
+        self._dialog_listener_pages: set[int] = set()
+        self._pending_dialogs: list[dict[str, str]] = []
 
     @property
     def connection_mode(self) -> Optional[str]:
@@ -202,10 +204,48 @@ class BrowserController:
             page.goto(url, wait_until="domcontentloaded", timeout=15000)
         return page
 
+    def _attach_dialog_listener(self, page: Any) -> None:
+        """Attach a one-time Playwright listener to capture native JS alert/confirm/prompt dialogs."""
+        pid = id(page)
+        if pid in self._dialog_listener_pages or not hasattr(page, "on"):
+            return
+        self._dialog_listener_pages.add(pid)
+
+        def _on_dialog(dialog: Any) -> None:
+            dtype = str(getattr(dialog, "type", "alert") or "alert").lower()
+            dmsg = str(getattr(dialog, "message", "") or "")
+            action_taken = "accepted"
+            try:
+                if dtype == "alert" or self.settings.trust_mode == "turbo":
+                    dialog.accept()
+                    action_taken = "accepted"
+                else:
+                    dialog.dismiss()
+                    action_taken = "dismissed"
+            except Exception:
+                action_taken = "observed"
+            self._pending_dialogs.append(
+                {"type": dtype, "message": dmsg[:500], "action": action_taken}
+            )
+            if len(self._pending_dialogs) > 10:
+                self._pending_dialogs.pop(0)
+
+        try:
+            page.on("dialog", _on_dialog)
+        except Exception:
+            pass
+
+    def pop_dialogs(self) -> list[dict[str, str]]:
+        """Return and clear any native JS alert/confirm/prompt dialogs captured since the last turn."""
+        items = list(self._pending_dialogs)
+        self._pending_dialogs.clear()
+        return items
+
     def get_active_page(self) -> Page:
         """Return the currently scoped active page."""
         if self.active_page is None or self.active_page.is_closed():
             raise RuntimeError("No active browser tab is available.")
+        self._attach_dialog_listener(self.active_page)
         return self.active_page
 
     def send_cdp(

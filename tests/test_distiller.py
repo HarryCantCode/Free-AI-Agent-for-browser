@@ -464,3 +464,62 @@ def test_distiller_extracts_facebook_messenger_roles_and_contenteditable():
         assert {"combobox", "option", "row", "gridcell", "textbox"}.issubset(roles)
 
         browser.close()
+
+
+def test_distiller_detects_web_toasts_and_native_extension_prompt():
+    distiller = PageDistiller()
+    toast_html = """
+    <!doctype html>
+    <html>
+    <head><title>Dashboard</title></head>
+    <body>
+      <main>
+        <h1>Settings</h1>
+        <button type="button">Save Changes</button>
+      </main>
+      <div role="alert" class="toast-banner" style="position:fixed;top:12px;right:12px;">
+        <span>Extension settings saved successfully.</span>
+        <button type="button">Undo</button>
+      </div>
+    </body>
+    </html>
+    """
+    addons_html = """
+    <!doctype html>
+    <html>
+    <head><title>Adblock Plus - Microsoft Edge Addons</title></head>
+    <body>
+      <main>
+        <h1>Adblock Plus - free ad blocker</h1>
+        <button type="button" disabled>Checking...</button>
+      </main>
+    </body>
+    </html>
+    """
+    with sync_playwright() as p:
+        browser = p.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 800})
+
+        # 1. Web toast & action button inside toast
+        page.set_content(toast_html)
+        snap = distiller.distill(page)
+        assert "[TOAST]" in snap.visible_text
+        assert "Extension settings saved successfully." in snap.toast_text
+        undo_el = next(el for el in snap.elements if el.label == "Undo")
+        assert undo_el.in_toast is True
+        assert "[toast]" in undo_el.format_line()
+        assert undo_el.id == 1  # prioritized at top ahead of background button
+
+        # 2. Native browser confirmation prompt detection on Edge Add-ons store ('Checking...')
+        from distiller import detect_native_prompt_flag
+
+        page.set_content(addons_html)
+        snap_addons = distiller.distill(page)
+        assert any(el.label == "Checking..." and el.disabled for el in snap_addons.elements)
+        assert detect_native_prompt_flag(
+            "https://microsoftedge.microsoft.com/addons/detail/adblock-plus",
+            snap_addons.elements,
+        ) is True
+        assert detect_native_prompt_flag("https://example.com", snap_addons.elements) is False
+
+        browser.close()

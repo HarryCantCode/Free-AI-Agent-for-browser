@@ -142,6 +142,17 @@ class SafetyGuard:
                 ),
             )
 
+        if flags.get("has_native_prompt"):
+            return SafetyDecision(
+                decision="manual_pause",
+                reason="Native browser confirmation dialog detected (e.g. 'Add extension' or permission prompt).",
+                prompt_text=(
+                    "A native browser confirmation popup (such as 'Add extension' or a permission dialog) appears to be open in your browser toolbar.\n"
+                    "Browser security prevents automation from clicking native browser-chrome dialogs directly.\n"
+                    "Please click the confirmation button (e.g. 'Add extension' / 'Allow') in the browser, then press Enter to continue."
+                ),
+            )
+
         if trust_mode != "turbo":
             lowered_url = (url or "").lower()
             for pattern in _CHECKPOINT_URL_PATTERNS:

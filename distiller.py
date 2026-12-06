@@ -23,6 +23,7 @@ class DistilledElement:
     disabled: bool = False
     in_dialog: bool = False
     in_iframe: bool = False
+    in_toast: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -38,6 +39,7 @@ class DistilledElement:
             "disabled": self.disabled,
             "in_dialog": self.in_dialog,
             "in_iframe": self.in_iframe,
+            "in_toast": self.in_toast,
         }
 
     def format_line(self) -> str:
@@ -64,6 +66,8 @@ class DistilledElement:
         prefixes: list[str] = []
         if self.in_dialog:
             prefixes.append("[dialog]")
+        if self.in_toast:
+            prefixes.append("[toast]")
         if self.in_iframe:
             prefixes.append("[iframe]")
         prefix = (" ".join(prefixes) + " ") if prefixes else ""
@@ -83,6 +87,7 @@ class PageSnapshot:
     flags: dict[str, bool]
     formatted_text: str
     dialog_text: str = ""
+    toast_text: str = ""
 
 
 DISTILL_JS = r"""
@@ -368,8 +373,10 @@ DISTILL_JS = r"""
   }
 
   const dialogSelector = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]';
+  const toastSelector = '[role="alert"], [role="status"], [aria-live="assertive"], [aria-live="polite"], [class*="toast" i], [class*="snackbar" i], [data-sonner-toast]';
   const popupSelector = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open], [role="listbox"], [role="menu"]';
   const isInOpenPopup = (el) => Boolean(el.closest && el.closest(popupSelector));
+  const isInToast = (el) => Boolean(el.closest && el.closest(toastSelector));
   const isEditableControl = (el) => {
     const tag = el.tagName.toLowerCase();
     const role = (el.getAttribute('role') || '').toLowerCase();
@@ -399,7 +406,7 @@ DISTILL_JS = r"""
   for (const entry of candidateEntries) {
     const tEl = entry.targetEl;
     const sEl = entry.stateEl;
-    if (isInOpenPopup(tEl) || tEl === document.activeElement || sEl === document.activeElement) {
+    if (isInOpenPopup(tEl) || isInToast(tEl) || tEl === document.activeElement || sEl === document.activeElement) {
       bucket1.push(entry);
     } else if (inViewport(tEl) && isEditableControl(sEl)) {
       bucket2.push(entry);
@@ -512,6 +519,7 @@ DISTILL_JS = r"""
       label = 'Document Editor';
     }
     const inDialog = isInOpenPopup(targetEl);
+    const inToast = !inDialog && isInToast(targetEl);
 
     elements.push({
       id,
@@ -525,10 +533,11 @@ DISTILL_JS = r"""
       options,
       disabled,
       in_dialog: inDialog,
+      in_toast: inToast,
     });
   });
 
-  // 3. Detect CAPTCHA frames/widgets
+  // 3. Detect CAPTCHA frames/widgets and native browser extension-install confirmation prompts
   const captchaSelectors = [
     'iframe[src*="recaptcha"]',
     'iframe[src*="hcaptcha"]',
@@ -542,6 +551,21 @@ DISTILL_JS = r"""
     const node = document.querySelector(sel);
     return node && isVisible(node);
   });
+
+  const hrefLower = (window.location.href || '').toLowerCase();
+  const isExtensionStore = (
+    hrefLower.includes('microsoftedge.microsoft.com/addons') ||
+    hrefLower.includes('chromewebstore.google.com') ||
+    hrefLower.includes('chrome.google.com/webstore') ||
+    hrefLower.includes('addons.mozilla.org')
+  );
+  let hasNativePrompt = false;
+  if (isExtensionStore) {
+    hasNativePrompt = elements.some(e => {
+      const lbl = (e.label || '').trim().toLowerCase();
+      return /^(checking|adding|installing)(\.\.\.|…)?$/.test(lbl);
+    });
+  }
 
   // 4. Extract open dialog text first, then main visible text (+ sidebars/body & shadow text in deep mode) without mutating DOM
   const ignoredTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'NAV', 'FOOTER']);
@@ -585,6 +609,19 @@ DISTILL_JS = r"""
   }
   const dialogText = textChunks.join(' ').trim();
 
+  const toastStartIdx = textChunks.length;
+  const openToasts = queryAllDeep(toastSelector).filter(el => isVisible(el) && !walkedNodes.has(el));
+  for (const toast of openToasts) {
+    if (charTotal >= maxTextChars) break;
+    const rawToast = (toast.innerText || toast.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!rawToast || rawToast.length > 500) continue;
+    walkedNodes.add(toast);
+    textChunks.push('[TOAST]');
+    charTotal += 8;
+    walk(toast, null);
+  }
+  const toastText = textChunks.slice(toastStartIdx).join(' ').trim();
+
   const primaryRoot = document.querySelector('main, article, [role="main"]') || document.body;
   if (primaryRoot) {
     walk(primaryRoot, walkedNodes);
@@ -599,10 +636,12 @@ DISTILL_JS = r"""
     title: document.title || '',
     visible_text: textChunks.join(' ').slice(0, maxTextChars).trim(),
     dialog_text: dialogText.slice(0, maxTextChars).trim(),
+    toast_text: toastText.slice(0, 1500).trim(),
     elements,
     flags: {
       has_password_field: hasPasswordField,
       has_captcha: hasCaptcha,
+      has_native_prompt: hasNativePrompt,
     },
   };
 }
@@ -679,6 +718,27 @@ def is_captcha_frame_url(url: str) -> bool:
         marker in lowered
         for marker in ("recaptcha", "hcaptcha", "challenges.cloudflare.com")
     )
+
+
+def detect_native_prompt_flag(url: str, elements: list[DistilledElement]) -> bool:
+    """Detect browser-chrome confirmation prompts (e.g. Edge/Chrome 'Add extension' while button shows 'Checking...')."""
+    href = (url or "").lower()
+    is_store = any(
+        host in href
+        for host in (
+            "microsoftedge.microsoft.com/addons",
+            "chromewebstore.google.com",
+            "chrome.google.com/webstore",
+            "addons.mozilla.org",
+        )
+    )
+    if not is_store:
+        return False
+    for el in elements:
+        lbl = (el.label or "").strip().lower().rstrip(".…")
+        if lbl in {"checking", "adding", "installing"}:
+            return True
+    return False
 
 
 def is_navigation_context_error(exc: Exception) -> bool:
@@ -830,6 +890,7 @@ def _parse_elements(
                 disabled=bool(item.get("disabled", False)),
                 in_dialog=bool(item.get("in_dialog", False)),
                 in_iframe=in_iframe,
+                in_toast=bool(item.get("in_toast", False)),
             )
         )
     return parsed
@@ -875,9 +936,11 @@ class PageDistiller:
             title = str(raw.get("title") or "")
             visible_text = str(raw.get("visible_text") or "")
             dialog_text = str(raw.get("dialog_text") or "")
+            toast_text = str(raw.get("toast_text") or "")
             flags = {
                 "has_password_field": bool((raw.get("flags") or {}).get("has_password_field", False)),
                 "has_captcha": bool((raw.get("flags") or {}).get("has_captcha", False)) or captcha_from_frame,
+                "has_native_prompt": bool((raw.get("flags") or {}).get("has_native_prompt", False)),
             }
             elements = _parse_elements(list(raw.get("elements") or []), in_iframe=False)
             elements_by_id = {el.id: el for el in elements}
@@ -894,6 +957,7 @@ class PageDistiller:
             flags = {
                 "has_password_field": bool((raw.get("flags") or {}).get("has_password_field", False)),
                 "has_captcha": bool((raw.get("flags") or {}).get("has_captcha", False)) or captcha_from_frame,
+                "has_native_prompt": bool((raw.get("flags") or {}).get("has_native_prompt", False)),
             }
             elements = _parse_elements(list(raw.get("elements") or []), in_iframe=False)
             elements_by_id: dict[int, DistilledElement] = {el.id: el for el in elements}
@@ -904,6 +968,9 @@ class PageDistiller:
             dialog_parts: list[str] = []
             if main_dialog := str(raw.get("dialog_text") or "").strip():
                 dialog_parts.append(main_dialog)
+            toast_parts: list[str] = []
+            if main_toast := str(raw.get("toast_text") or "").strip():
+                toast_parts.append(main_toast)
 
             next_id = 1 + len(elements)
             for fr in eligible_child_frames:
@@ -932,6 +999,9 @@ class PageDistiller:
                 flags["has_captcha"] = flags["has_captcha"] or bool(
                     fr_flags.get("has_captcha", False)
                 )
+                flags["has_native_prompt"] = flags["has_native_prompt"] or bool(
+                    fr_flags.get("has_native_prompt", False)
+                )
                 fr_elems = _parse_elements(list(fr_raw.get("elements") or []), in_iframe=True)
                 for el in fr_elems:
                     elements.append(el)
@@ -942,9 +1012,16 @@ class PageDistiller:
                     visible_parts.append(f"[IFRAME] {fr_text}")
                 if fr_dialog := str(fr_raw.get("dialog_text") or "").strip():
                     dialog_parts.append(fr_dialog)
+                if fr_toast := str(fr_raw.get("toast_text") or "").strip():
+                    toast_parts.append(fr_toast)
 
             visible_text = "\n".join(visible_parts)[: (9000 if deep else 6000)]
             dialog_text = "\n".join(dialog_parts)[: (5000 if deep else 4000)]
+            toast_text = "\n".join(toast_parts)[:1500]
+
+        flags["has_native_prompt"] = flags.get("has_native_prompt", False) or detect_native_prompt_flag(
+            url, elements
+        )
 
         if len(elements) < 3 and hasattr(page, "context"):
             ax_tree = extract_accessibility_tree(page, max_nodes=60, max_chars=2000)
@@ -970,6 +1047,7 @@ class PageDistiller:
             flags=flags,
             formatted_text=formatted_text,
             dialog_text=dialog_text,
+            toast_text=toast_text,
         )
 
     def read_page(self, page: Any, focus: str = "all", max_chars: int = 12000) -> str:

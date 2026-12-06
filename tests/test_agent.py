@@ -906,3 +906,48 @@ def test_agent_blocker_recovery_injects_alternative_strategies_on_repeated_error
     assert "DO NOT repeat these" in recovery_fb
     assert "Missing Contact" in recovery_fb
     memory.close()
+
+
+def test_agent_stops_infinite_read_page_loop_on_unchanged_page(tmp_path):
+    settings = Settings(gemini_api_key="k", trust_mode="balanced", db_path=tmp_path / "m14.db")
+    memory = MemoryStore(settings.db_path)
+
+    chk_btn = DistilledElement(1, "button", "button", "", "Checking...", disabled=True)
+    snaps = [
+        _snap("https://example.com/install", "same_chk", [chk_btn]),
+        _snap("https://example.com/install", "same_chk", [chk_btn]),
+        _snap("https://example.com/install", "same_chk", [chk_btn]),
+    ]
+    browser = _FakeBrowser("https://example.com/install")
+    brain = _FakeBrain(
+        [
+            AgentDecision(
+                reason="Read page 1",
+                progress_update="Checking",
+                actions=[ActionCall(tool="read_page", focus="all")],
+            ),
+            AgentDecision(
+                reason="Read page 2",
+                progress_update="Still checking",
+                actions=[ActionCall(tool="read_page", focus="all")],
+            ),
+            AgentDecision(
+                reason="Stop looping and ask user",
+                progress_update="Waiting on native popup",
+                actions=[ActionCall(tool="done", summary="Paused for browser confirmation")],
+            ),
+        ]
+    )
+    agent = BrowserAgent(
+        settings=settings,
+        browser=browser,
+        distiller=_FakeDistiller(snaps),
+        brain=brain,
+        safety=SafetyGuard(),
+        memory=memory,
+        ui=_FakeUI(),
+    )
+    res = agent.run("Install extension")
+    assert res["status"] == "done"
+    assert "called read_page multiple times" in brain.calls[2]["extra_feedback"]
+    memory.close()

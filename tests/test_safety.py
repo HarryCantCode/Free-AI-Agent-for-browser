@@ -144,3 +144,17 @@ def test_messenger_send_and_press_key_guardrails():
     assert guard.evaluate({"tool": "press_key", "key": "Enter"}, None, "https://www.facebook.com/messages/t/123", "balanced").decision == "confirm"
     assert guard.evaluate({"tool": "press_key", "key": "Enter"}, None, "https://www.facebook.com/messages/t/123", "readonly").decision == "block"
     assert guard.evaluate({"tool": "press_key", "key": "Enter"}, None, "https://www.facebook.com/messages/t/123", "turbo").decision == "allow"
+
+
+def test_native_browser_prompt_always_triggers_manual_pause():
+    guard = SafetyGuard()
+    for mode in ("strict", "balanced", "readonly", "turbo"):
+        res = guard.detect_manual_intervention(
+            "https://microsoftedge.microsoft.com/addons/detail/adblock",
+            "Adblock Plus",
+            {"has_native_prompt": True},
+            trust_mode=mode,
+        )
+        assert res is not None
+        assert res.decision == "manual_pause"
+        assert "Add extension" in res.prompt_text
