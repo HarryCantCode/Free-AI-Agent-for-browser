@@ -1,0 +1,896 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const savedScheme = localStorage.getItem("agent-ui-color-scheme");
+      if (savedScheme === "light" || savedScheme === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = savedScheme;
+      }
+      const savedTheme = localStorage.getItem("agent-ui-theme");
+      if (savedTheme && /^(default|tokyo-night|catppuccin|nord|rose-pine|solarized)$/.test(savedTheme)) {
+        document.documentElement.dataset.theme = savedTheme;
+      }
+    } catch (_) {
+      /* Ignore storage access errors in restricted contexts */
+    }
+  </script>
+  <title>Browser AI Agent | Workspace</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body data-reasoning="true">
+  <a href="#main-chat" class="skip-link visually-hidden">Skip to main chat</a>
+
+  <!-- Centralized screen reader live regions -->
+  <div id="sr-polite" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+  <div id="sr-alert" class="visually-hidden" role="alert"></div>
+
+  <div class="app-frame" id="app-frame">
+    <header class="app-header">
+      <div class="header-group">
+        <button
+          type="button"
+          id="btn-toggle-left"
+          class="btn btn--ghost btn--sm panel-toggle-btn"
+          aria-controls="controls-panel"
+          aria-expanded="true"
+        >
+          <svg aria-hidden="true" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+            <line x1="9" y1="4" x2="9" y2="20"></line>
+          </svg>
+          <span>Controls</span>
+        </button>
+
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="9"></circle>
+              <path d="M13 7L9 13h4l-1 4 4-6h-4l1-4z"></path>
+            </svg>
+          </span>
+          <h1 id="main-heading" class="app-title">Browser AI Agent</h1>
+        </div>
+      </div>
+
+      <div class="header-status">
+        <span id="ws-status-pill" class="status-pill status-pill--neutral">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="ws-status-text">Connecting...</span>
+        </span>
+        <span id="task-status-pill" class="status-pill status-pill--neutral">
+          <span id="task-status-text">Idle</span>
+        </span>
+      </div>
+
+      <div class="header-group">
+        <button
+          type="button"
+          id="btn-theme-menu"
+          class="btn btn--ghost btn--sm"
+          popovertarget="theme-popover"
+          aria-label="Appearance theme"
+        >
+          <svg aria-hidden="true" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <span class="hide-narrow">Theme</span>
+        </button>
+
+        <button
+          type="button"
+          id="btn-toggle-right"
+          class="btn btn--ghost btn--sm panel-toggle-btn"
+          aria-controls="models-panel"
+          aria-expanded="true"
+        >
+          <span>Models</span>
+          <svg aria-hidden="true" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+            <line x1="15" y1="4" x2="15" y2="20"></line>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Non-modal appearance popover -->
+    <div id="theme-popover" popover="auto" class="theme-popover" role="region" aria-label="Appearance and theme settings">
+      <div class="theme-popover-body">
+        <fieldset class="segmented-fieldset">
+          <legend class="theme-legend">Color Mode</legend>
+          <div class="segmented-control segmented-control--3">
+            <label class="segment">
+              <input type="radio" name="color_scheme" value="system" checked>
+              <span>System</span>
+            </label>
+            <label class="segment">
+              <input type="radio" name="color_scheme" value="light">
+              <span>Light</span>
+            </label>
+            <label class="segment">
+              <input type="radio" name="color_scheme" value="dark">
+              <span>Dark</span>
+            </label>
+          </div>
+          <p id="theme-system-label" class="helper-text">System (Currently dark)</p>
+        </fieldset>
+
+        <fieldset class="palette-fieldset">
+          <legend class="theme-legend">Theme Palette</legend>
+          <div class="palette-grid">
+            <label class="palette-card">
+              <input type="radio" name="ui_theme" value="default" checked>
+              <span class="palette-swatches" aria-hidden="true">
+                <span class="swatch-dot swatch-dot--default-bg"></span>
+                <span class="swatch-dot swatch-dot--default-surface"></span>
+                <span class="swatch-dot swatch-dot--default-accent"></span>
+              </span>
+              <span class="palette-meta">
+                <span class="palette-name">Default Slate</span>
+                <span class="palette-sub">Classic Cobalt</span>
+              </span>
+            </label>
+
+            <label class="palette-card">
+              <input type="radio" name="ui_theme" value="tokyo-night">
+              <span class="palette-swatches" aria-hidden="true">
+                <span class="swatch-dot swatch-dot--tokyo-bg"></span>
+                <span class="swatch-dot swatch-dot--tokyo-surface"></span>
+                <span class="swatch-dot swatch-dot--tokyo-accent"></span>
+              </span>
+              <span class="palette-meta">
+                <span class="palette-name">Tokyo Night</span>
+                <span class="palette-sub">Neon Indigo</span>
+              </span>
+            </label>
+
+            <label class="palette-card">
+              <input type="radio" name="ui_theme" value="catppuccin">
+              <span class="palette-swatches" aria-hidden="true">
+                <span class="swatch-dot swatch-dot--cat-bg"></span>
+                <span class="swatch-dot swatch-dot--cat-surface"></span>
+                <span class="swatch-dot swatch-dot--cat-accent"></span>
+              </span>
+              <span class="palette-meta">
+                <span class="palette-name">Catppuccin</span>
+                <span class="palette-sub">Cozy Mauve</span>
+              </span>
+            </label>
+
+            <label class="palette-card">
+              <input type="radio" name="ui_theme" value="nord">
+              <span class="palette-swatches" aria-hidden="true">
+                <span class="swatch-dot swatch-dot--nord-bg"></span>
+                <span class="swatch-dot swatch-dot--nord-surface"></span>
+                <span class="swatch-dot swatch-dot--nord-accent"></span>
+              </span>
+              <span class="palette-meta">
+                <span class="palette-name">Nord</span>
+                <span class="palette-sub">Arctic Frost</span>
+              </span>
+            </label>
+
+            <label class="palette-card">
+              <input type="radio" name="ui_theme" value="rose-pine">
+              <span class="palette-swatches" aria-hidden="true">
+                <span class="swatch-dot swatch-dot--rose-bg"></span>
+                <span class="swatch-dot swatch-dot--rose-surface"></span>
+                <span class="swatch-dot swatch-dot--rose-accent"></span>
+              </span>
+              <span class="palette-meta">
+                <span class="palette-name">Ros&eacute; Pine</span>
+                <span class="palette-sub">Warm Plum</span>
+              </span>
+            </label>
+
+            <label class="palette-card">
+              <input type="radio" name="ui_theme" value="solarized">
+              <span class="palette-swatches" aria-hidden="true">
+                <span class="swatch-dot swatch-dot--sol-bg"></span>
+                <span class="swatch-dot swatch-dot--sol-surface"></span>
+                <span class="swatch-dot swatch-dot--sol-accent"></span>
+              </span>
+              <span class="palette-meta">
+                <span class="palette-name">Solarized</span>
+                <span class="palette-sub">Precision Teal</span>
+              </span>
+            </label>
+          </div>
+        </fieldset>
+      </div>
+    </div>
+
+    <!-- Backdrop for mobile/tablet overlay drawers -->
+    <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+
+    <div class="workspace-shell" id="workspace-shell">
+      <!-- LEFT PANEL: Controls & Workflows -->
+      <aside id="controls-panel" class="side-panel side-panel--left" aria-label="Controls and Workflows">
+        <div class="drawer-bar">
+          <h2 class="drawer-title">Controls &amp; Workflows</h2>
+          <button type="button" id="btn-close-left" class="btn btn--ghost btn--sm" aria-label="Close controls panel">
+            Close
+          </button>
+        </div>
+
+        <div class="panel-scroll">
+          <!-- Browser & Tab Control -->
+          <section class="panel-card" aria-labelledby="heading-browser">
+            <div class="card-head">
+              <h2 id="heading-browser" class="section-heading">Browser &amp; Tabs</h2>
+              <span id="browser-badge" class="badge badge--neutral">Checking...</span>
+            </div>
+
+            <div class="field-row">
+              <div class="field">
+                <label for="browser-type-select" class="field-label">Browser</label>
+                <select id="browser-type-select" class="control-input">
+                  <option value="edge">Microsoft Edge</option>
+                  <option value="chrome">Google Chrome</option>
+                  <option value="chromium">Playwright Chromium</option>
+                </select>
+              </div>
+              <div class="field-action-align">
+                <button type="button" id="btn-browser-connect" class="btn btn--secondary btn--sm">
+                  Attach / Launch
+                </button>
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="label-row">
+                <label for="tab-select" class="field-label">Active Tab</label>
+                <div class="inline-actions">
+                  <button type="button" id="btn-refresh-tabs" class="btn btn--ghost btn--xs" aria-label="Refresh browser tabs">
+                    Refresh
+                  </button>
+                  <button type="button" id="btn-new-tab" class="btn btn--ghost btn--xs" aria-label="Open a new browser tab">
+                    + New Tab
+                  </button>
+                </div>
+              </div>
+              <select id="tab-select" class="control-input">
+                <option value="">No tabs loaded</option>
+              </select>
+              <p id="active-tab-url" class="helper-text truncate-line">Not connected to a tab yet.</p>
+            </div>
+          </section>
+
+          <!-- Trust Mode -->
+          <section class="panel-card" aria-labelledby="heading-trust">
+            <div class="card-head">
+              <h2 id="heading-trust" class="section-heading">Safety &amp; Mode</h2>
+            </div>
+
+            <fieldset class="segmented-fieldset">
+              <legend class="field-label">Trust Mode</legend>
+              <div class="segmented-control segmented-control--4" id="trust-mode-group">
+                <label class="segment">
+                  <input type="radio" name="trust_mode" value="strict">
+                  <span>Strict</span>
+                </label>
+                <label class="segment">
+                  <input type="radio" name="trust_mode" value="balanced" checked>
+                  <span>Balanced</span>
+                </label>
+                <label class="segment">
+                  <input type="radio" name="trust_mode" value="readonly">
+                  <span>Read-Only</span>
+                </label>
+                <label class="segment">
+                  <input type="radio" name="trust_mode" value="turbo">
+                  <span>Turbo</span>
+                </label>
+              </div>
+            </fieldset>
+            <p id="trust-mode-hint" class="helper-text">
+              Confirms sensitive actions (Send, Pay, Delete); routine clicks proceed.
+            </p>
+
+            <div class="toggle-list">
+              <div class="toggle-item">
+                <div class="toggle-copy">
+                  <label for="toggle-reasoning" class="toggle-title">Memory Reasoning</label>
+                  <p id="reasoning-desc" class="helper-text">Recalls past lessons &amp; shows [AI] reasoning</p>
+                </div>
+                <input
+                  id="toggle-reasoning"
+                  type="checkbox"
+                  role="switch"
+                  class="toggle-switch"
+                  aria-describedby="reasoning-desc"
+                  checked
+                >
+              </div>
+
+              <div class="toggle-item">
+                <div class="toggle-copy">
+                  <label for="toggle-alternatives" class="toggle-title">Blocker Alternatives</label>
+                  <p id="alternatives-desc" class="helper-text">Auto-pivots when stuck on a page</p>
+                </div>
+                <input
+                  id="toggle-alternatives"
+                  type="checkbox"
+                  role="switch"
+                  class="toggle-switch"
+                  aria-describedby="alternatives-desc"
+                  checked
+                >
+              </div>
+            </div>
+
+            <details class="compact-disclosure">
+              <summary>Speed &amp; Config</summary>
+              <div class="disclosure-body">
+                <fieldset class="segmented-fieldset">
+                  <legend class="field-label">Speed Profile</legend>
+                  <div class="segmented-control segmented-control--3" id="speed-profile-group">
+                    <label class="segment">
+                      <input type="radio" name="speed_profile" value="fast" checked>
+                      <span>Fast</span>
+                    </label>
+                    <label class="segment">
+                      <input type="radio" name="speed_profile" value="normal">
+                      <span>Normal</span>
+                    </label>
+                    <label class="segment">
+                      <input type="radio" name="speed_profile" value="careful">
+                      <span>Careful</span>
+                    </label>
+                  </div>
+                </fieldset>
+                <button type="button" id="btn-reload-env" class="btn btn--secondary btn--sm btn--full">
+                  Reload .env Settings
+                </button>
+              </div>
+            </details>
+          </section>
+
+          <!-- Saved Workflows -->
+          <section class="panel-card" aria-labelledby="heading-workflows">
+            <div class="card-head">
+              <h2 id="heading-workflows" class="section-heading">Saved Workflows</h2>
+              <button type="button" id="btn-save-workflow" class="btn btn--secondary btn--xs">
+                + Save Current
+              </button>
+            </div>
+            <details id="workflows-disclosure" class="compact-disclosure">
+              <summary id="workflows-summary">Workflows (0)</summary>
+              <div class="disclosure-body">
+                <div id="workflows-container" class="entity-list-wrap">
+                  <p class="empty-state-text">Loading workflows...</p>
+                </div>
+              </div>
+            </details>
+          </section>
+
+          <!-- Recent / Resumable Tasks -->
+          <section class="panel-card" aria-labelledby="heading-tasks">
+            <div class="card-head">
+              <h2 id="heading-tasks" class="section-heading">Recent Tasks</h2>
+            </div>
+            <details id="recent-tasks-disclosure" class="compact-disclosure">
+              <summary id="recent-tasks-summary">Tasks (0)</summary>
+              <div class="disclosure-body">
+                <div id="recent-tasks-container" class="entity-list-wrap">
+                  <p class="empty-state-text">Loading recent tasks...</p>
+                </div>
+              </div>
+            </details>
+          </section>
+        </div>
+      </aside>
+
+      <div
+        id="resizer-left"
+        class="panel-resizer panel-resizer--left"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize controls panel"
+        aria-controls="controls-panel"
+        aria-valuemin="272"
+        aria-valuemax="400"
+        aria-valuenow="304"
+        tabindex="0"
+      ></div>
+
+      <!-- CENTER PANEL: Main Chat Window -->
+      <main id="main-chat" class="chat-panel" tabindex="-1">
+        <!-- Active Task / Execution Checklist Banner -->
+        <section id="active-task-bar" class="task-banner" hidden aria-label="Active task progress">
+          <div class="task-banner-top">
+            <div class="task-banner-info">
+              <span id="banner-task-badge" class="badge badge--info">Running</span>
+              <span id="banner-task-goal" class="task-banner-goal"></span>
+            </div>
+            <span id="banner-step-count" class="step-counter">Step 0</span>
+          </div>
+          <details id="checklist-disclosure" class="checklist-disclosure" open hidden>
+            <summary id="checklist-summary">Execution Checklist</summary>
+            <ol id="checklist-items" class="checklist-items"></ol>
+          </details>
+        </section>
+
+        <!-- Chat Feed -->
+        <div id="chat-feed" class="chat-feed" role="log" aria-label="Agent conversation and live progress">
+          <section id="chat-empty-state" class="chat-welcome">
+            <h2 class="welcome-title">Ready to automate your browser</h2>
+            <p class="welcome-subtitle">
+              Choose an open tab on the left, set your Trust Mode, and describe any web task below.
+              You can pause, guide, approve sensitive actions, or switch LLM models mid-flight.
+            </p>
+            <div class="starter-chips" aria-label="Example prompts">
+              <button type="button" class="chip-btn starter-prompt" data-prompt="Read the current page and summarize the key points">
+                Summarize active tab
+              </button>
+              <button type="button" class="chip-btn starter-prompt" data-prompt="Scrape the main table or items on this page and save them">
+                Scrape structured data
+              </button>
+              <button type="button" class="chip-btn starter-prompt" data-prompt="/recall">
+                Recall saved memory
+              </button>
+            </div>
+          </section>
+        </div>
+
+        <!-- Live Transient Status Strip -->
+        <div id="live-status-bar" class="live-status-bar" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="live-status-text" class="live-status-text"></span>
+        </div>
+
+        <!-- Bottom Composer -->
+        <form id="composer-form" class="composer" novalidate>
+          <div class="composer-field">
+            <label for="task-input" class="visually-hidden">Task prompt or command</label>
+            <textarea
+              id="task-input"
+              name="task"
+              rows="2"
+              placeholder="Tell the agent what to do (Enter to send, Shift+Enter for new line)..."
+              enterkeyhint="send"
+            ></textarea>
+          </div>
+          <div class="composer-actions">
+            <div class="composer-actions-left">
+              <button type="button" id="btn-continue-resume" class="btn btn--secondary btn--sm">
+                Continue / Resume
+              </button>
+            </div>
+            <div class="composer-actions-right">
+              <button type="button" id="btn-stop-task" class="btn btn--danger btn--sm" disabled>
+                Stop / Cancel
+              </button>
+              <button type="submit" id="btn-send-task" class="btn btn--primary btn--sm">
+                Send
+              </button>
+            </div>
+          </div>
+        </form>
+      </main>
+
+      <div
+        id="resizer-right"
+        class="panel-resizer panel-resizer--right"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize models panel"
+        aria-controls="models-panel"
+        aria-valuemin="280"
+        aria-valuemax="400"
+        aria-valuenow="336"
+        tabindex="0"
+      ></div>
+
+      <!-- RIGHT PANEL: Models & Live Stats -->
+      <aside id="models-panel" class="side-panel side-panel--right" aria-label="Models and Live Statistics">
+        <div class="drawer-bar">
+          <h2 class="drawer-title">Models &amp; Live Stats</h2>
+          <button type="button" id="btn-close-right" class="btn btn--ghost btn--sm" aria-label="Close models panel">
+            Close
+          </button>
+        </div>
+
+        <div class="panel-scroll">
+          <!-- Active LLM Switcher -->
+          <section class="panel-card" aria-labelledby="heading-active-llm">
+            <div class="card-head">
+              <h2 id="heading-active-llm" class="section-heading">Active LLM</h2>
+              <button type="button" id="btn-open-add-llm" class="btn btn--primary btn--xs">
+                + Add LLM API
+              </button>
+            </div>
+
+            <div class="field">
+              <label for="active-llm-select" class="field-label">Primary Failover Model</label>
+              <select id="active-llm-select" class="control-input">
+                <option value="">No LLM configured</option>
+              </select>
+              <p id="active-provider-note" class="helper-text">Select a verified profile or add one above.</p>
+            </div>
+          </section>
+
+          <!-- Live Model Statistics -->
+          <section class="panel-card" aria-labelledby="heading-llm-stats">
+            <div class="card-head">
+              <h2 id="heading-llm-stats" class="section-heading">Live Model Statistics</h2>
+              <span id="stats-total-calls" class="badge badge--neutral">0 calls</span>
+            </div>
+
+            <div class="kpi-strip" id="llm-kpi-strip" aria-label="Aggregate token and rate limit summary">
+              <div class="kpi-box">
+                <span class="kpi-label">Tokens In</span>
+                <span class="kpi-value" id="kpi-tokens-in">0</span>
+              </div>
+              <div class="kpi-box">
+                <span class="kpi-label">Tokens Out</span>
+                <span class="kpi-value" id="kpi-tokens-out">0</span>
+              </div>
+              <div class="kpi-box">
+                <span class="kpi-label">429 / Err</span>
+                <span class="kpi-value" id="kpi-errors">0</span>
+              </div>
+            </div>
+
+            <div id="llm-profiles-container" class="entity-list-wrap">
+              <p class="empty-state-text">Loading LLM profiles...</p>
+            </div>
+
+            <details class="compact-disclosure" id="stats-table-disclosure">
+              <summary>View Full Stats Table</summary>
+              <div class="disclosure-body">
+                <div tabindex="0" role="region" aria-labelledby="stats-table-caption" class="table-wrapper">
+                  <table class="data-table">
+                    <caption id="stats-table-caption" class="visually-hidden">Per-LLM usage statistics</caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Profile</th>
+                        <th scope="col">Calls</th>
+                        <th scope="col">In</th>
+                        <th scope="col">Out</th>
+                        <th scope="col">429/Err</th>
+                        <th scope="col">Lat</th>
+                      </tr>
+                    </thead>
+                    <tbody id="llm-stats-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </details>
+          </section>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Toast notifications popover -->
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <!-- MODAL 1: Add LLM API Profile -->
+  <dialog id="add-llm-dialog" class="modal-dialog" closedby="any" aria-labelledby="add-llm-title">
+    <form id="add-llm-form" class="dialog-form" novalidate>
+      <div class="dialog-header">
+        <h1 id="add-llm-title" class="dialog-title">Add LLM API Profile</h1>
+        <button type="button" id="btn-close-add-llm" class="btn btn--ghost btn--sm" aria-label="Close Add LLM modal">
+          Close
+        </button>
+      </div>
+
+      <div class="dialog-body">
+        <fieldset class="preset-fieldset">
+          <legend class="field-label">Provider Preset</legend>
+          <div class="preset-grid" id="llm-preset-group">
+            <label class="preset-card">
+              <input type="radio" name="llm_provider" value="gemini" checked>
+              <span class="preset-name">Gemini</span>
+              <span class="preset-sub">Google AI Studio</span>
+            </label>
+            <label class="preset-card">
+              <input type="radio" name="llm_provider" value="groq">
+              <span class="preset-name">Groq</span>
+              <span class="preset-sub">Fast Inference</span>
+            </label>
+            <label class="preset-card">
+              <input type="radio" name="llm_provider" value="openrouter">
+              <span class="preset-name">OpenRouter</span>
+              <span class="preset-sub">Multi-Model API</span>
+            </label>
+            <label class="preset-card">
+              <input type="radio" name="llm_provider" value="ollama">
+              <span class="preset-name">Local Ollama</span>
+              <span class="preset-sub">No key needed</span>
+            </label>
+            <label class="preset-card">
+              <input type="radio" name="llm_provider" value="custom">
+              <span class="preset-name">Custom</span>
+              <span class="preset-sub">OpenAI-Compatible</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <div class="field">
+          <label for="llm-name" class="field-label">Profile Name <span aria-hidden="true">*</span></label>
+          <input
+            id="llm-name"
+            name="name"
+            type="text"
+            class="control-input"
+            required
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="llm-name-hint llm-name-err"
+            placeholder="e.g. groq-llama"
+          >
+          <span id="llm-name-hint" class="helper-text">Unique short label shown in switcher &amp; stats.</span>
+          <span id="llm-name-err" class="field-error" hidden></span>
+        </div>
+
+        <div class="field" id="llm-base-url-field" hidden>
+          <label for="llm-base-url" class="field-label">Base URL <span aria-hidden="true">*</span></label>
+          <input
+            id="llm-base-url"
+            name="base_url"
+            type="url"
+            class="control-input"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="llm-base-url-hint llm-base-url-err"
+            placeholder="https://api.example.com/v1"
+          >
+          <span id="llm-base-url-hint" class="helper-text">OpenAI-compatible endpoint ending in /v1.</span>
+          <span id="llm-base-url-err" class="field-error" hidden></span>
+        </div>
+
+        <div class="field">
+          <label for="llm-model" class="field-label">Model Name <span aria-hidden="true">*</span></label>
+          <input
+            id="llm-model"
+            name="model"
+            type="text"
+            class="control-input"
+            required
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="llm-model-err"
+          >
+          <span id="llm-model-err" class="field-error" hidden></span>
+        </div>
+
+        <div class="field" id="llm-api-key-field">
+          <label for="llm-api-key" class="field-label">API Key <span aria-hidden="true">*</span></label>
+          <div class="password-wrap">
+            <input
+              id="llm-api-key"
+              name="api_key"
+              type="password"
+              class="control-input"
+              autocomplete="new-password"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              aria-describedby="llm-key-hint llm-key-err"
+              placeholder="Paste your API key"
+            >
+            <button
+              type="button"
+              id="btn-toggle-key-visibility"
+              class="btn btn--secondary btn--sm"
+              aria-pressed="false"
+              aria-label="Show API key"
+            >
+              Show
+            </button>
+          </div>
+          <span id="llm-key-hint" class="helper-text">Stored locally in .env; never saved in SQLite or sent anywhere else.</span>
+          <span id="llm-key-err" class="field-error" hidden></span>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="llm-set-active" type="checkbox" checked>
+          <span>Set as Active LLM immediately after verification</span>
+        </label>
+
+        <!-- 2-Step Smoke Test Live Feedback -->
+        <div id="smoke-test-panel" class="smoke-test-panel" hidden aria-live="polite">
+          <div class="smoke-steps">
+            <div class="smoke-step" id="smoke-step-1">1. Connection &amp; Auth Check</div>
+            <div class="smoke-step" id="smoke-step-2">2. JSON Schema Validation</div>
+          </div>
+          <p id="smoke-test-message" class="smoke-test-message"></p>
+          <div id="smoke-suggestions-wrap" class="smoke-suggestions" hidden>
+            <span class="helper-text">Suggested models (click to apply):</span>
+            <div id="smoke-suggestions-chips" class="chip-row"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="dialog-footer">
+        <button type="button" id="btn-cancel-add-llm" class="btn btn--ghost">Cancel</button>
+        <button type="button" id="btn-save-unverified-llm" class="btn btn--secondary" hidden>
+          Save as Unverified
+        </button>
+        <button type="submit" id="btn-test-save-llm" class="btn btn--primary">
+          Test &amp; Save
+        </button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL 2: Save Workflow -->
+  <dialog id="save-workflow-dialog" class="modal-dialog" closedby="any" aria-labelledby="save-wf-title">
+    <form id="save-workflow-form" class="dialog-form" novalidate>
+      <div class="dialog-header">
+        <h1 id="save-wf-title" class="dialog-title">Save Reusable Workflow</h1>
+        <button type="button" id="btn-close-save-wf" class="btn btn--ghost btn--sm" aria-label="Close Save Workflow modal">
+          Close
+        </button>
+      </div>
+
+      <div class="dialog-body">
+        <div class="field">
+          <label for="wf-name" class="field-label">Workflow Shortcut Name <span aria-hidden="true">*</span></label>
+          <input
+            id="wf-name"
+            name="name"
+            type="text"
+            class="control-input"
+            required
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="wf-name-err"
+            placeholder="e.g. gmail-triage"
+          >
+          <span id="wf-name-err" class="field-error" hidden></span>
+        </div>
+
+        <div class="field">
+          <label for="wf-goal" class="field-label">Task Goal <span aria-hidden="true">*</span></label>
+          <textarea
+            id="wf-goal"
+            name="goal"
+            rows="3"
+            class="control-input"
+            required
+            aria-describedby="wf-goal-err"
+            placeholder="Describe what the agent should accomplish when this workflow runs..."
+          ></textarea>
+          <span id="wf-goal-err" class="field-error" hidden></span>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <label for="wf-start-url" class="field-label">Start URL (Optional)</label>
+            <button type="button" id="btn-use-active-url" class="btn btn--ghost btn--xs">
+              Use Active Tab URL
+            </button>
+          </div>
+          <input
+            id="wf-start-url"
+            name="start_url"
+            type="url"
+            class="control-input"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="wf-url-err"
+            placeholder="https://..."
+          >
+          <span id="wf-url-err" class="field-error" hidden></span>
+        </div>
+
+        <div class="field">
+          <label for="wf-trust-mode" class="field-label">Trust Mode Override (Optional)</label>
+          <select id="wf-trust-mode" name="trust_mode" class="control-input">
+            <option value="">Use current workspace default</option>
+            <option value="strict">Strict</option>
+            <option value="balanced">Balanced</option>
+            <option value="readonly">Read-Only</option>
+            <option value="turbo">Turbo</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="dialog-footer">
+        <button type="button" id="btn-cancel-save-wf" class="btn btn--ghost">Cancel</button>
+        <button type="submit" id="btn-submit-save-wf" class="btn btn--primary">Save Workflow</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL 3: Open New Browser Tab -->
+  <dialog id="new-tab-dialog" class="modal-dialog modal-dialog--sm" closedby="any" aria-labelledby="new-tab-title">
+    <form id="new-tab-form" class="dialog-form" novalidate>
+      <div class="dialog-header">
+        <h1 id="new-tab-title" class="dialog-title">Open New Browser Tab</h1>
+        <button type="button" id="btn-close-new-tab" class="btn btn--ghost btn--sm" aria-label="Close Open New Tab modal">
+          Close
+        </button>
+      </div>
+      <div class="dialog-body">
+        <div class="field">
+          <label for="new-tab-url" class="field-label">Target URL (Optional)</label>
+          <input
+            id="new-tab-url"
+            name="url"
+            type="url"
+            class="control-input"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="new-tab-hint new-tab-err"
+            placeholder="https://example.com (leave blank for blank tab)"
+          >
+          <span id="new-tab-hint" class="helper-text">Only http:// or https:// URLs are permitted.</span>
+          <span id="new-tab-err" class="field-error" hidden></span>
+        </div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" id="btn-cancel-new-tab" class="btn btn--ghost">Cancel</button>
+        <button type="submit" id="btn-submit-new-tab" class="btn btn--primary">Open Tab</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL 4: Destructive Confirmation Dialog -->
+  <dialog id="confirm-action-dialog" class="modal-dialog modal-dialog--sm" closedby="any" aria-labelledby="confirm-action-title">
+    <form method="dialog" class="dialog-form">
+      <div class="dialog-header">
+        <h1 id="confirm-action-title" class="dialog-title">Confirm Action</h1>
+      </div>
+      <div class="dialog-body">
+        <p id="confirm-action-body" class="confirm-copy"></p>
+      </div>
+      <div class="dialog-footer">
+        <button type="submit" value="keep" id="btn-confirm-keep" class="btn btn--secondary" autofocus>
+          Keep
+        </button>
+        <button type="submit" value="delete" id="btn-confirm-danger" class="btn btn--danger">
+          Delete
+        </button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL 5: Session Token Unlock -->
+  <dialog id="token-dialog" class="modal-dialog modal-dialog--sm" closedby="none" aria-labelledby="token-dialog-title">
+    <form id="token-form" class="dialog-form" novalidate>
+      <div class="dialog-header">
+        <h1 id="token-dialog-title" class="dialog-title">Enter Session Token</h1>
+      </div>
+      <div class="dialog-body">
+        <p class="helper-text">
+          Paste the per-launch session token displayed in your terminal to connect securely to 127.0.0.1:8000.
+        </p>
+        <div class="field">
+          <label for="session-token-input" class="field-label">Session Token <span aria-hidden="true">*</span></label>
+          <input
+            id="session-token-input"
+            name="token"
+            type="password"
+            class="control-input"
+            required
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="session-token-err"
+            placeholder="Paste launch token..."
+          >
+          <span id="session-token-err" class="field-error" hidden></span>
+        </div>
+      </div>
+      <div class="dialog-footer">
+        <button type="submit" id="btn-unlock-session" class="btn btn--primary">Connect</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

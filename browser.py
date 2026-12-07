@@ -68,6 +68,36 @@ class BrowserController:
         self.allowed_pages: list[Page] = []
         self._dialog_listener_pages: set[int] = set()
         self._pending_dialogs: list[dict[str, str]] = []
+        self._protected_origins: set[str] = set()
+
+    def set_protected_origins(self, origins: list[str] | tuple[str, ...] | set[str]) -> None:
+        """Register Web UI origins (e.g. http://127.0.0.1:8000) that the agent must never automate or close."""
+        normalized: set[str] = set()
+        for raw in origins:
+            parsed = urlparse(str(raw or "").strip())
+            if parsed.scheme and parsed.netloc:
+                normalized.add(f"{parsed.scheme.lower()}://{parsed.netloc.lower()}")
+        self._protected_origins = normalized
+
+    def is_protected_url(self, url: str) -> bool:
+        """Return True if url belongs to a protected origin (such as the Agent's own Web Chat UI)."""
+        if not self._protected_origins or not url:
+            return False
+        parsed = urlparse(str(url).strip())
+        if not parsed.scheme or not parsed.netloc:
+            return False
+        origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        return origin in self._protected_origins
+
+    def _controllable_pages(self) -> list[Page]:
+        """Return open non-closed pages excluding any protected Web UI tabs."""
+        if self._context is None:
+            return []
+        return [
+            p
+            for p in self._context.pages
+            if not p.is_closed() and not self.is_protected_url(str(getattr(p, "url", "") or ""))
+        ]
 
     @property
     def connection_mode(self) -> Optional[str]:
@@ -159,11 +189,11 @@ class BrowserController:
         self._mode = "launch"
 
     def list_tabs(self) -> list[dict[str, Any]]:
-        """Return 1-based metadata for open non-closed pages in the current context."""
+        """Return 1-based metadata for open controllable pages (excluding protected Web UI tabs)."""
         if self._context is None:
             return []
         tabs: list[dict[str, Any]] = []
-        pages = [p for p in self._context.pages if not p.is_closed()]
+        pages = self._controllable_pages()
         for idx, page in enumerate(pages, start=1):
             try:
                 title = page.title() or "(untitled)"
@@ -180,10 +210,10 @@ class BrowserController:
         return tabs
 
     def select_tab(self, index: int) -> None:
-        """Select a 1-based open tab as the active scoped tab."""
+        """Select a 1-based controllable open tab as the active scoped tab."""
         if self._context is None:
             raise RuntimeError("Browser context is not connected.")
-        pages = [p for p in self._context.pages if not p.is_closed()]
+        pages = self._controllable_pages()
         if index < 1 or index > len(pages):
             raise ValueError(f"Tab index {index} out of range (1..{len(pages)}).")
         page = pages[index - 1]
@@ -193,9 +223,11 @@ class BrowserController:
             self.allowed_pages.append(page)
 
     def open_new_tab(self, url: Optional[str] = None) -> Page:
-        """Open a new scoped tab and optionally navigate to a URL."""
+        """Open a new scoped automation tab and optionally navigate to a URL."""
         if self._context is None:
             raise RuntimeError("Browser context is not connected.")
+        if url and self.is_protected_url(url):
+            raise ValueError("Cannot open a controllable automation tab to the protected Web UI origin.")
         page = self._context.new_page()
         page.bring_to_front()
         self.active_page = page
@@ -248,9 +280,22 @@ class BrowserController:
         return bytes(page.screenshot(type="jpeg", quality=bounded_quality, full_page=False))
 
     def get_active_page(self) -> Page:
-        """Return the currently scoped active page."""
+        """Return the currently scoped active page (never a protected Web UI tab)."""
         if self.active_page is None or self.active_page.is_closed():
-            raise RuntimeError("No active browser tab is available.")
+            if self._context is not None:
+                controllable = self._controllable_pages()
+                if controllable:
+                    self.active_page = controllable[-1]
+                else:
+                    return self.open_new_tab()
+            else:
+                raise RuntimeError("No active browser tab is available.")
+        if self.is_protected_url(str(getattr(self.active_page, "url", "") or "")):
+            controllable = self._controllable_pages()
+            if controllable:
+                self.active_page = controllable[-1]
+            else:
+                return self.open_new_tab()
         self._attach_dialog_listener(self.active_page)
         return self.active_page
 
@@ -390,6 +435,8 @@ class BrowserController:
 
         if tool == "goto":
             url = str(action.get("url") or "").strip()
+            if self.is_protected_url(url):
+                return False, "Cannot navigate the automation tab to the protected Web UI origin."
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=15000)
                 return True, f"Navigated to {page.url}"
