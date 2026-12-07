@@ -158,3 +158,22 @@ def test_native_browser_prompt_always_triggers_manual_pause():
         assert res is not None
         assert res.decision == "manual_pause"
         assert "Add extension" in res.prompt_text
+
+
+def test_strict_mode_allows_same_domain_open_tab_and_confirms_external_domain():
+    guard = SafetyGuard()
+    same = guard.evaluate(
+        {"tool": "open_tab", "url": "https://www.youtube.com/results?search_query=song+2"},
+        None,
+        "https://www.youtube.com/watch?v=abc123",
+        "strict",
+    )
+    assert same.decision == "allow"
+
+    external = guard.evaluate(
+        {"tool": "open_tab", "url": "https://vimeo.com/123"},
+        None,
+        "https://www.youtube.com/watch?v=abc123",
+        "strict",
+    )
+    assert external.decision == "confirm"

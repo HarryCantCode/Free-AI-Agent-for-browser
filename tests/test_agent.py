@@ -1215,3 +1215,65 @@ def test_agent_reasoning_mode_on_injects_memory_and_off_skips_memory_and_ui_prin
     assert len(actions) == 1
     assert actions[0]["reason"] == "Silent fast completion"
     memory.close()
+
+
+def test_agent_batches_consecutive_open_tab_calls_and_stops_before_click(tmp_path):
+    from brain import SYSTEM_PROMPT
+
+    assert "MULTI-TAB / MULTI-ITEM TASKS" in SYSTEM_PROMPT
+
+    settings = Settings(gemini_api_key="k", trust_mode="balanced", db_path=tmp_path / "m_tabs.db")
+    memory = MemoryStore(settings.db_path)
+
+    def exec_fn(action, page):
+        if action.get("tool") == "open_tab":
+            page.url = action.get("url") or "about:blank"
+            return True, f"Opened {page.url}"
+        return True, "ok"
+
+    browser = _FakeBrowser("https://www.youtube.com/watch?v=song1", actions_fn=exec_fn)
+    btn = DistilledElement(1, "a", "link", "", "Play Song 4")
+    snaps = [
+        _snap("https://www.youtube.com/watch?v=song1", "yt1", [btn]),
+        _snap("https://www.youtube.com/results?search_query=song+4", "yt2", [btn]),
+    ]
+    brain = _FakeBrain(
+        [
+            AgentDecision(
+                reason="Open 3 songs in separate tabs without overwriting song 1",
+                progress_update="Opening tabs",
+                actions=[
+                    ActionCall(tool="open_tab", url="https://www.youtube.com/results?search_query=song+2"),
+                    ActionCall(tool="open_tab", url="https://www.youtube.com/results?search_query=song+3"),
+                    ActionCall(tool="open_tab", url="https://www.youtube.com/results?search_query=song+4"),
+                    # Page-dependent click after open_tab must wait for next snapshot observation
+                    ActionCall(tool="click", element_id=1),
+                ],
+            ),
+            AgentDecision(
+                reason="Done opening songs",
+                progress_update="Done",
+                actions=[ActionCall(tool="done", summary="Opened 3 new YouTube song tabs.")],
+            ),
+        ]
+    )
+    agent = BrowserAgent(
+        settings=settings,
+        browser=browser,
+        distiller=_FakeDistiller(snaps),
+        brain=brain,
+        safety=SafetyGuard(),
+        memory=memory,
+        ui=_FakeUI(),
+    )
+    res = agent.run("Play 4 different YouTube songs")
+    assert res["status"] == "done"
+    opened_urls = [a["url"] for a in browser.executed if a.get("tool") == "open_tab"]
+    assert opened_urls == [
+        "https://www.youtube.com/results?search_query=song+2",
+        "https://www.youtube.com/results?search_query=song+3",
+        "https://www.youtube.com/results?search_query=song+4",
+    ]
+    # Click after open_tab was NOT executed blindly on stale snapshot
+    assert not any(a.get("tool") == "click" for a in browser.executed)
+    memory.close()

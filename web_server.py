@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse, JSONResponse
@@ -185,6 +185,10 @@ class LLMAddRequest(BaseModel):
 
 class LLMUseRequest(BaseModel):
     name: str
+
+
+class ChatResetRequest(BaseModel):
+    cancel_running: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -624,6 +628,7 @@ class WebAgentRuntime:
         self._browser_connected = browser is not None and getattr(browser, "connection_mode", None) is not None
         self._browser_error = ""
         self._cached_tabs: list[dict[str, Any]] = []
+        self._conversation_id: str = uuid.uuid4().hex[:12]
 
         self._active_task: dict[str, Any] = {
             "running": False,
@@ -875,6 +880,7 @@ class WebAgentRuntime:
     def get_full_state(self, *, refresh_tabs: bool = False) -> dict[str, Any]:
         tabs_payload = self.get_tabs_payload(refresh=refresh_tabs)
         return {
+            "conversation_id": self._conversation_id,
             "settings": self.get_settings_snapshot(),
             "browser": tabs_payload["browser"],
             "tabs": tabs_payload["tabs"],
@@ -1295,6 +1301,44 @@ class WebAgentRuntime:
         self.ui.request_cancel()
         return {"cancelling": True, "task_id": self.active_task_id}
 
+    def reset_chat(self, *, cancel_running: bool = False) -> dict[str, Any]:
+        """Start a fresh conversation while preserving workflows, LLM profiles/stats, and SQLite history."""
+        if self.is_task_running():
+            if not cancel_running:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A task is currently running. Stop it first before starting a new chat.",
+                )
+            self.ui.request_cancel()
+
+        with self._state_lock:
+            self._conversation_id = uuid.uuid4().hex[:12]
+            self._active_task = {
+                "running": False,
+                "task_id": None,
+                "goal": "",
+                "status": "idle",
+                "step_count": 0,
+                "understood_goal": "",
+                "checklist": [],
+                "pending_prompt": None,
+            }
+            conv_id = self._conversation_id
+
+        payload = {
+            "reset": True,
+            "conversation_id": conv_id,
+            "active_task": self.get_active_task_snapshot(),
+        }
+        self.ws_manager.broadcast_threadsafe(
+            "chat_reset",
+            {
+                "conversation_id": conv_id,
+                "active_task": payload["active_task"],
+            },
+        )
+        return payload
+
     # --- Settings & LLM Profile Management ---
 
     def patch_settings(self, req: SettingsPatchRequest) -> dict[str, Any]:
@@ -1622,10 +1666,11 @@ def create_app(
         runtime.broadcast_workflows_updated()
         return {"workflow": saved, "workflows": runtime.get_workflows_list()}
 
-    @app.delete("/api/workflows/{name}", dependencies=[Depends(require_auth)])
+    @app.delete("/api/workflows/{name:path}", dependencies=[Depends(require_auth)])
     async def api_delete_workflow(name: str):
-        if not runtime.memory.delete_workflow(name):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Workflow {name!r} not found.")
+        decoded = unquote(name).strip()
+        if not runtime.memory.delete_workflow(decoded):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Workflow {decoded!r} not found.")
         runtime.broadcast_workflows_updated()
         return {"deleted": True, "workflows": runtime.get_workflows_list()}
 
@@ -1660,6 +1705,10 @@ def create_app(
     async def api_cancel_task():
         return runtime.cancel_active_task()
 
+    @app.post("/api/chat/reset", dependencies=[Depends(require_auth)])
+    async def api_reset_chat(req: Optional[ChatResetRequest] = None):
+        return runtime.reset_chat(cancel_running=bool(req.cancel_running) if req is not None else False)
+
     @app.post("/api/tasks/respond", dependencies=[Depends(require_auth)])
     async def api_respond_prompt(req: PromptRespondRequest):
         ok, detail = runtime.ui.resolve_prompt(req.prompt_id, req.action, req.text)
@@ -1685,9 +1734,9 @@ def create_app(
     async def api_use_llm(req: LLMUseRequest):
         return runtime.use_llm_profile(req.name)
 
-    @app.delete("/api/llms/{name}", dependencies=[Depends(require_auth)])
+    @app.delete("/api/llms/{name:path}", dependencies=[Depends(require_auth)])
     async def api_delete_llm(name: str):
-        return runtime.delete_llm_profile(name)
+        return runtime.delete_llm_profile(unquote(name).strip())
 
     # --- Memory & Scraped Data Utilities ---
 

@@ -4,7 +4,18 @@
   const TOKEN_STORAGE_KEY = "agent_session_token";
   const SCHEME_STORAGE_KEY = "agent-ui-color-scheme";
   const THEME_STORAGE_KEY = "agent-ui-theme";
-  const VALID_THEMES = new Set(["default", "tokyo-night", "catppuccin", "nord", "rose-pine", "solarized"]);
+  const VALID_THEMES = new Set([
+    "default",
+    "tokyo-night",
+    "catppuccin",
+    "nord",
+    "rose-pine",
+    "solarized",
+    "coffee",
+    "matcha",
+    "gruvbox",
+    "terracotta",
+  ]);
   const THEME_LABELS = {
     default: "Default Slate",
     "tokyo-night": "Tokyo Night",
@@ -12,6 +23,10 @@
     nord: "Nord",
     "rose-pine": "Rosé Pine",
     solarized: "Solarized",
+    coffee: "Coffee",
+    matcha: "Matcha",
+    gruvbox: "Gruvbox",
+    terracotta: "Terracotta",
   };
   const LEFT_WIDTH_STORAGE_KEY = "agent-ui-left-panel-width";
   const RIGHT_WIDTH_STORAGE_KEY = "agent-ui-right-panel-width";
@@ -133,6 +148,7 @@
     drawerBackdrop: document.getElementById("drawer-backdrop"),
     btnToggleLeft: document.getElementById("btn-toggle-left"),
     btnToggleRight: document.getElementById("btn-toggle-right"),
+    btnNewChat: document.getElementById("btn-new-chat"),
     btnCloseLeft: document.getElementById("btn-close-left"),
     btnCloseRight: document.getElementById("btn-close-right"),
 
@@ -357,6 +373,7 @@
     }
 
     for (const dialog of document.querySelectorAll("dialog")) {
+      if (dialog.id === "confirm-action-dialog") continue;
       dialog.addEventListener("close", () => {
         queueMicrotask(() => {
           dialog.returnValue = "";
@@ -1338,6 +1355,56 @@
     });
   }
 
+  function resetChatFeedUI() {
+    for (const child of Array.from(el.chatFeed.children)) {
+      if (child !== el.chatEmptyState) {
+        child.remove();
+      }
+    }
+    if (el.chatEmptyState) {
+      el.chatEmptyState.hidden = false;
+    }
+    if (el.liveStatusBar) {
+      el.liveStatusBar.hidden = true;
+    }
+    state.activeTask = {
+      running: false,
+      task_id: null,
+      goal: "",
+      status: "idle",
+      step_count: 0,
+      understood_goal: "",
+      checklist: [],
+      pending_prompt: null,
+    };
+    renderChecklistBar();
+    renderTaskControls();
+  }
+
+  async function requestNewChat(cancelRunning = false) {
+    if (state.activeTask.running && !cancelRunning) {
+      openDestructiveConfirm({
+        title: "Stop current task and start a new chat?",
+        body: "An agent task is currently running. Starting a new chat will cancel the active task and clear the conversation feed. Saved workflows and LLM stats are preserved.",
+        confirmLabel: "Stop & New Chat",
+        onConfirm: async () => {
+          await requestNewChat(true);
+        },
+      });
+      return;
+    }
+    try {
+      await apiFetch("/api/chat/reset", {
+        method: "POST",
+        body: { cancel_running: Boolean(cancelRunning) },
+      });
+      resetChatFeedUI();
+      showToast("Started a new conversation.", "ok");
+    } catch (err) {
+      showToast(err.message || "Failed to reset chat.", "error");
+    }
+  }
+
   function appendUserMessage(text) {
     hideEmptyWelcome();
     const row = createEl("div", "msg-row msg-row--user");
@@ -1833,6 +1900,9 @@
         break;
       case "prompt_resolved":
         markPromptCardResolved(String(data.prompt_id || ""), data.resolution || "Done");
+        break;
+      case "chat_reset":
+        resetChatFeedUI();
         break;
       case "task_finished":
         el.liveStatusBar.hidden = true;
@@ -2548,15 +2618,31 @@
     el.wfStartUrl.addEventListener("input", () => clearFieldError(el.wfStartUrl, el.wfUrlErr));
     el.saveWorkflowForm.addEventListener("submit", submitSaveWorkflow);
 
-    // Destructive confirmation dialog
-    el.confirmActionDialog.addEventListener("close", () => {
-      const returnVal = el.confirmActionDialog.returnValue;
-      const fn = state.pendingConfirmAction;
+    // Destructive confirmation dialog (explicit button handlers — never relies on form method="dialog" returnValue)
+    el.btnConfirmKeep.addEventListener("click", () => {
       state.pendingConfirmAction = null;
-      if (returnVal === "delete" && typeof fn === "function") {
-        fn();
+      if (el.confirmActionDialog.open) {
+        el.confirmActionDialog.close("keep");
       }
     });
+    el.btnConfirmDanger.addEventListener("click", async () => {
+      const fn = state.pendingConfirmAction;
+      state.pendingConfirmAction = null;
+      if (el.confirmActionDialog.open) {
+        el.confirmActionDialog.close("delete");
+      }
+      if (typeof fn === "function") {
+        await fn();
+      }
+    });
+    el.confirmActionDialog.addEventListener("cancel", () => {
+      state.pendingConfirmAction = null;
+    });
+
+    // New Chat button
+    if (el.btnNewChat) {
+      el.btnNewChat.addEventListener("click", () => requestNewChat(false));
+    }
 
     // Chat Composer (IME-safe Enter submit)
     el.taskInput.addEventListener("input", autoSizeTextarea);

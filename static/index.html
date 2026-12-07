@@ -11,7 +11,7 @@
         document.querySelector('meta[name="color-scheme"]').content = savedScheme;
       }
       const savedTheme = localStorage.getItem("agent-ui-theme");
-      if (savedTheme && /^(default|tokyo-night|catppuccin|nord|rose-pine|solarized)$/.test(savedTheme)) {
+      if (savedTheme && /^(default|tokyo-night|catppuccin|nord|rose-pine|solarized|coffee|matcha|gruvbox|terracotta)$/.test(savedTheme)) {
         document.documentElement.dataset.theme = savedTheme;
       }
     } catch (_) {
@@ -68,6 +68,20 @@
       </div>
 
       <div class="header-group">
+        <button
+          type="button"
+          id="btn-new-chat"
+          class="btn btn--ghost btn--sm"
+          aria-label="Start a new chat conversation"
+          title="Start a new chat (clears feed; keeps workflows &amp; LLM stats)"
+        >
+          <svg aria-hidden="true" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+          <span class="hide-narrow">New Chat</span>
+        </button>
+
         <button
           type="button"
           id="btn-theme-menu"
@@ -198,6 +212,58 @@
               <span class="palette-meta">
                 <span class="palette-name">Solarized</span>
                 <span class="palette-sub">Precision Teal</span>
+              </span>
+            </label>
+
+            <label class="palette-card">
+              <input type="radio" name="ui_theme" value="coffee">
+              <span class="palette-swatches" aria-hidden="true">
+                <span class="swatch-dot swatch-dot--coffee-bg"></span>
+                <span class="swatch-dot swatch-dot--coffee-surface"></span>
+                <span class="swatch-dot swatch-dot--coffee-accent"></span>
+              </span>
+              <span class="palette-meta">
+                <span class="palette-name">Coffee</span>
+                <span class="palette-sub">Espresso &amp; Oat</span>
+              </span>
+            </label>
+
+            <label class="palette-card">
+              <input type="radio" name="ui_theme" value="matcha">
+              <span class="palette-swatches" aria-hidden="true">
+                <span class="swatch-dot swatch-dot--matcha-bg"></span>
+                <span class="swatch-dot swatch-dot--matcha-surface"></span>
+                <span class="swatch-dot swatch-dot--matcha-accent"></span>
+              </span>
+              <span class="palette-meta">
+                <span class="palette-name">Matcha</span>
+                <span class="palette-sub">Ceremonial Sage</span>
+              </span>
+            </label>
+
+            <label class="palette-card">
+              <input type="radio" name="ui_theme" value="gruvbox">
+              <span class="palette-swatches" aria-hidden="true">
+                <span class="swatch-dot swatch-dot--gruv-bg"></span>
+                <span class="swatch-dot swatch-dot--gruv-surface"></span>
+                <span class="swatch-dot swatch-dot--gruv-accent"></span>
+              </span>
+              <span class="palette-meta">
+                <span class="palette-name">Gruvbox</span>
+                <span class="palette-sub">Warm Amber</span>
+              </span>
+            </label>
+
+            <label class="palette-card">
+              <input type="radio" name="ui_theme" value="terracotta">
+              <span class="palette-swatches" aria-hidden="true">
+                <span class="swatch-dot swatch-dot--terra-bg"></span>
+                <span class="swatch-dot swatch-dot--terra-surface"></span>
+                <span class="swatch-dot swatch-dot--terra-accent"></span>
+              </span>
+              <span class="palette-meta">
+                <span class="palette-name">Terracotta</span>
+                <span class="palette-sub">Desert Clay</span>
               </span>
             </label>
           </div>
@@ -842,7 +908,7 @@
 
   <!-- MODAL 4: Destructive Confirmation Dialog -->
   <dialog id="confirm-action-dialog" class="modal-dialog modal-dialog--sm" closedby="any" aria-labelledby="confirm-action-title">
-    <form method="dialog" class="dialog-form">
+    <div class="dialog-form">
       <div class="dialog-header">
         <h1 id="confirm-action-title" class="dialog-title">Confirm Action</h1>
       </div>
@@ -850,14 +916,14 @@
         <p id="confirm-action-body" class="confirm-copy"></p>
       </div>
       <div class="dialog-footer">
-        <button type="submit" value="keep" id="btn-confirm-keep" class="btn btn--secondary" autofocus>
+        <button type="button" id="btn-confirm-keep" class="btn btn--secondary">
           Keep
         </button>
-        <button type="submit" value="delete" id="btn-confirm-danger" class="btn btn--danger">
+        <button type="button" id="btn-confirm-danger" class="btn btn--danger">
           Delete
         </button>
       </div>
-    </form>
+    </div>
   </dialog>
 
   <!-- MODAL 5: Session Token Unlock -->

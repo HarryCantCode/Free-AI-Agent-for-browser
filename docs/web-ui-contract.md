@@ -289,6 +289,9 @@ All endpoints return JSON and require valid session token headers. Standard erro
 - **`POST /api/tasks/cancel`**
   - Signals cancellation on the active task (`UserCancelRequested` / interrupt flag) and immediately unblocks any pending `confirm`/`ask_user`/`manual_pause` prompt with `"cancel"`.
   - Returns `{ "cancelling": true, "task_id": int | null }`.
+- **`POST /api/chat/reset`**
+  - Request body (optional): `{ "cancel_running": false }`.
+  - Resets the active conversation cleanly (generates a fresh `conversation_id`, detaches active task state, broadcasts `chat_reset`), while preserving saved workflows, LLM profiles & usage stats, user preferences, and SQLite task history. Returns `409` if a task is running and `cancel_running` is `false`.
 - **`POST /api/tasks/respond`**
   - Resolves a pending interactive prompt (`confirm`, `ask_user`, or `manual_pause`):
     ```json
@@ -425,6 +428,7 @@ All server-to-client frames are JSON objects:
 | `prompt_manual_pause` | `{ "prompt_id": str, "task_id": int, "message": str }` | Renders inline card with `[Handle Manually & Resume]` and `[Cancel Task]` |
 | `prompt_resolved` | `{ "prompt_id": str, "task_id": int \| null, "resolution": str }` | Locks/collapses the interactive card showing chosen resolution |
 | `task_finished` | `{ "task_id": int, "status": "done \| cancelled \| paused \| failed", "elapsed_sec": float, "stats": { "total": int, "ok": int, "error": int, "rejected": int, "skipped": int, "issues": [...] }, "summary_text": str }` | Renders final Task Summary card (safely parsing Markdown tables into DOM `<table>`), refreshes `recent_tasks` and `llms_updated`, disables Stop button |
+| `chat_reset` | `{ "conversation_id": str, "active_task": <ActiveTaskSnapshot> }` | Clears chat feed, restores welcome state, and resets active task UI while preserving workflows & LLM stats |
 | `error` | `{ "code": str, "message": str }` | Displays plain-language error banner in chat feed |
 
 > **Important Backend Note on Live Stats Updates:**

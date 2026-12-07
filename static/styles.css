@@ -423,6 +423,146 @@
       --color-scrollbar-track: light-dark(#eee8d5, #00232c);
       --color-scrollbar-thumb: light-dark(#72868b, #3a6d7b);
     }
+
+    /* Theme Palette: Coffee (Oat Latte / Dark Roast) */
+    :root[data-theme="coffee"] {
+      --color-bg-canvas: light-dark(#f3ece4, #140f0c);
+      --color-bg-surface: light-dark(#fbf7f2, #1e1713);
+      --color-bg-elevated: light-dark(#ffffff, #29201a);
+      --color-bg-subtle: light-dark(#ece2d7, #251d18);
+      --color-bg-hover: light-dark(#e2d4c5, #342820);
+
+      --color-text-primary: light-dark(#2c1f18, #f2e8df);
+      --color-text-secondary: light-dark(#564034, #d6c5b6);
+      --color-text-muted: light-dark(#6f5546, #ae9988);
+
+      --color-border-subtle: light-dark(#dcccbd, #3a2d24);
+      --color-border-strong: light-dark(#a48b78, #634f41);
+      --color-input-border: light-dark(#7e6554, #786150);
+
+      --color-action-primary: light-dark(#7c4a26, #93582c);
+      --color-action-primary-hover: light-dark(#643a1d, #a96736);
+      --color-accent-text: light-dark(#7c4a26, #d9a472);
+      --color-accent-tint: light-dark(#f6ebe0, #342419);
+
+      --color-status-ok: light-dark(#3b6b3e, #8ec48a);
+      --color-status-ok-bg: light-dark(#ecf5ec, #1b2a1d);
+      --color-status-warn: light-dark(#9a5812, #e8b566);
+      --color-status-warn-bg: light-dark(#fbf2e4, #332616);
+      --color-status-danger: light-dark(#a8302b, #eb7d78);
+      --color-status-danger-bg: light-dark(#fcedec, #361c1b);
+      --color-action-danger: light-dark(#a8302b, #bd3d37);
+      --color-action-danger-hover: light-dark(#8b2520, #9f302b);
+
+      --color-focus-ring: light-dark(#7c4a26, #e2b487);
+      --color-scrollbar-track: light-dark(#ece2d7, #19130f);
+      --color-scrollbar-thumb: light-dark(#8c7361, #634f41);
+    }
+
+    /* Theme Palette: Matcha (Matcha Milk / Forest Tea) */
+    :root[data-theme="matcha"] {
+      --color-bg-canvas: light-dark(#eef3ec, #0f1611);
+      --color-bg-surface: light-dark(#f8faf6, #172119);
+      --color-bg-elevated: light-dark(#ffffff, #202e23);
+      --color-bg-subtle: light-dark(#e4ece0, #1d2a20);
+      --color-bg-hover: light-dark(#d7e3d2, #283a2c);
+
+      --color-text-primary: light-dark(#1b2a1e, #e7f0e6);
+      --color-text-secondary: light-dark(#3c5240, #c2d4c2);
+      --color-text-muted: light-dark(#526b57, #95ad97);
+
+      --color-border-subtle: light-dark(#ccdac8, #2d4031);
+      --color-border-strong: light-dark(#86a089, #4e6953);
+      --color-input-border: light-dark(#5e7a62, #5d7c63);
+
+      --color-action-primary: light-dark(#3b6e3f, #386e40);
+      --color-action-primary-hover: light-dark(#2e5932, #468450);
+      --color-accent-text: light-dark(#2f5d34, #8fd196);
+      --color-accent-tint: light-dark(#e6f3e7, #1c3322);
+
+      --color-status-ok: light-dark(#256d49, #6ee0a6);
+      --color-status-ok-bg: light-dark(#e7f6ee, #142f22);
+      --color-status-warn: light-dark(#945b10, #e6be67);
+      --color-status-warn-bg: light-dark(#faf2e3, #302816);
+      --color-status-danger: light-dark(#ad2e34, #f08086);
+      --color-status-danger-bg: light-dark(#fceced, #361b1e);
+      --color-action-danger: light-dark(#ad2e34, #c43c43);
+      --color-action-danger-hover: light-dark(#8f2328, #a63036);
+
+      --color-focus-ring: light-dark(#2f5d34, #8fd196);
+      --color-scrollbar-track: light-dark(#e4ece0, #131c15);
+      --color-scrollbar-thumb: light-dark(#6c8770, #4e6953);
+    }
+
+    /* Theme Palette: Gruvbox (Retro Parchment / Dark Wood) */
+    :root[data-theme="gruvbox"] {
+      --color-bg-canvas: light-dark(#f2e5bc, #1d2021);
+      --color-bg-surface: light-dark(#fbf1c7, #282828);
+      --color-bg-elevated: light-dark(#fff9dd, #32302f);
+      --color-bg-subtle: light-dark(#ebdbb2, #2e2c2b);
+      --color-bg-hover: light-dark(#dfd0a7, #3c3836);
+
+      --color-text-primary: light-dark(#282828, #ebdbb2);
+      --color-text-secondary: light-dark(#504945, #d5c4a1);
+      --color-text-muted: light-dark(#665c54, #a89984);
+
+      --color-border-subtle: light-dark(#d5c4a1, #44403d);
+      --color-border-strong: light-dark(#928374, #665c54);
+      --color-input-border: light-dark(#665c54, #7c6f64);
+
+      --color-action-primary: light-dark(#af3a03, #b54509);
+      --color-action-primary-hover: light-dark(#8f2e02, #cc5312);
+      --color-accent-text: light-dark(#af3a03, #fabd2f);
+      --color-accent-tint: light-dark(#f7e2be, #3d2e1b);
+
+      --color-status-ok: light-dark(#596306, #b8bb26);
+      --color-status-ok-bg: light-dark(#eff0cf, #2c3119);
+      --color-status-warn: light-dark(#8f5c00, #fe8019);
+      --color-status-warn-bg: light-dark(#f7e9c6, #3b2a19);
+      --color-status-danger: light-dark(#9d0006, #fb4934);
+      --color-status-danger-bg: light-dark(#f9ddd7, #3c1e1c);
+      --color-action-danger: light-dark(#9d0006, #cc241d);
+      --color-action-danger-hover: light-dark(#7d0005, #ae1d17);
+
+      --color-focus-ring: light-dark(#af3a03, #fabd2f);
+      --color-scrollbar-track: light-dark(#ebdbb2, #1d2021);
+      --color-scrollbar-thumb: light-dark(#7c6f64, #665c54);
+    }
+
+    /* Theme Palette: Terracotta (Sunbaked Sand / Canyon Dusk) */
+    :root[data-theme="terracotta"] {
+      --color-bg-canvas: light-dark(#f5ede8, #18110f);
+      --color-bg-surface: light-dark(#fdf9f6, #231916);
+      --color-bg-elevated: light-dark(#ffffff, #2f221e);
+      --color-bg-subtle: light-dark(#efe3db, #2a1e1b);
+      --color-bg-hover: light-dark(#e5d4ca, #3a2a25);
+
+      --color-text-primary: light-dark(#311e18, #f4e9e4);
+      --color-text-secondary: light-dark(#5c3f36, #d9c4bc);
+      --color-text-muted: light-dark(#75544a, #b3988e);
+
+      --color-border-subtle: light-dark(#e0cec4, #42302a);
+      --color-border-strong: light-dark(#ab8d80, #6d5249);
+      --color-input-border: light-dark(#856559, #82645a);
+
+      --color-action-primary: light-dark(#a8442a, #b1482c);
+      --color-action-primary-hover: light-dark(#8c3620, #c85638);
+      --color-accent-text: light-dark(#9a3b22, #ee9b7a);
+      --color-accent-tint: light-dark(#faeae4, #3b241d);
+
+      --color-status-ok: light-dark(#336c47, #86c79c);
+      --color-status-ok-bg: light-dark(#ebf5ee, #192c21);
+      --color-status-warn: light-dark(#9c5910, #ebb967);
+      --color-status-warn-bg: light-dark(#fcf2e4, #342617);
+      --color-status-danger: light-dark(#ab2a31, #f27980);
+      --color-status-danger-bg: light-dark(#fdebeb, #3a1c1e);
+      --color-action-danger: light-dark(#ab2a31, #c4363e);
+      --color-action-danger-hover: light-dark(#8d2026, #a62b32);
+
+      --color-focus-ring: light-dark(#9a3b22, #ee9b7a);
+      --color-scrollbar-track: light-dark(#efe3db, #1d1512);
+      --color-scrollbar-thumb: light-dark(#8f7165, #6d5249);
+    }
   }
 }
 
@@ -1268,6 +1408,29 @@
     min-block-size: 0;
     min-inline-size: 0;
     background-color: var(--color-bg-canvas);
+    background-image:
+      radial-gradient(
+        circle at 18% 18%,
+        color-mix(in srgb, var(--color-action-primary) 12%, transparent) 0%,
+        transparent 48%
+      ),
+      radial-gradient(
+        circle at 82% 28%,
+        color-mix(in srgb, var(--color-status-ok) 8%, transparent) 0%,
+        transparent 46%
+      ),
+      radial-gradient(
+        circle at 48% 85%,
+        color-mix(in srgb, var(--color-action-primary) 9%, transparent) 0%,
+        transparent 52%
+      ),
+      radial-gradient(
+        circle at 1px 1px,
+        color-mix(in srgb, var(--color-border-strong) 28%, transparent) 1px,
+        transparent 0
+      );
+    background-size: 100% 100%, 100% 100%, 100% 100%, 24px 24px;
+    background-position: center, center, center, 0 0;
   }
 
   .task-banner {
@@ -1787,6 +1950,9 @@
     border-radius: var(--radius-lg);
     box-shadow: var(--shadow-lg);
     inline-size: min(21rem, calc(100dvw - 1.5rem));
+    max-block-size: calc(100dvh - 5rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .theme-popover-body {
@@ -1888,6 +2054,22 @@
   .swatch-dot--sol-bg { background-color: light-dark(#fdf6e3, #002b36); }
   .swatch-dot--sol-surface { background-color: light-dark(#eee8d5, #073642); }
   .swatch-dot--sol-accent { background-color: light-dark(#0f766e, #2dd4bf); }
+
+  .swatch-dot--coffee-bg { background-color: light-dark(#f3ece4, #140f0c); }
+  .swatch-dot--coffee-surface { background-color: light-dark(#e2d4c5, #29201a); }
+  .swatch-dot--coffee-accent { background-color: light-dark(#7c4a26, #d9a472); }
+
+  .swatch-dot--matcha-bg { background-color: light-dark(#eef3ec, #0f1611); }
+  .swatch-dot--matcha-surface { background-color: light-dark(#d7e3d2, #202e23); }
+  .swatch-dot--matcha-accent { background-color: light-dark(#3b6e3f, #8fd196); }
+
+  .swatch-dot--gruv-bg { background-color: light-dark(#f2e5bc, #1d2021); }
+  .swatch-dot--gruv-surface { background-color: light-dark(#dfd0a7, #32302f); }
+  .swatch-dot--gruv-accent { background-color: light-dark(#af3a03, #fabd2f); }
+
+  .swatch-dot--terra-bg { background-color: light-dark(#f5ede8, #18110f); }
+  .swatch-dot--terra-surface { background-color: light-dark(#e5d4ca, #2f221e); }
+  .swatch-dot--terra-accent { background-color: light-dark(#a8442a, #ee9b7a); }
 
   .palette-meta {
     display: flex;

@@ -312,12 +312,18 @@ class SafetyGuard:
                     decision="block",
                     reason=f"Blocked unsafe URL scheme in open_tab({target_url!r}).",
                 )
-            leaving_domain = bool(target_url and _is_http_url(current_url) and not is_same_domain(current_url, target_url))
+            same_domain = bool(target_url and _is_http_url(current_url) and is_same_domain(current_url, target_url))
+            leaving_domain = bool(target_url and _is_http_url(current_url) and not same_domain)
             if trust_mode == "strict":
+                if same_domain:
+                    return SafetyDecision(
+                        decision="allow",
+                        reason=f"Same-domain new tab ({extract_domain(target_url)}) allowed in 'strict' mode.",
+                    )
                 desc = target_url or "a blank tab"
                 return SafetyDecision(
                     decision="confirm",
-                    reason="Opening new tabs requires confirmation in 'strict' mode.",
+                    reason="Opening new tabs to external domains requires confirmation in 'strict' mode.",
                     prompt_text=f"Should I open a new tab ({desc})?",
                 )
             if trust_mode == "readonly" and leaving_domain:

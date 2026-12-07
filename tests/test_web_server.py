@@ -484,3 +484,79 @@ def test_open_web_ui_in_agent_browser_launches_and_reuses_same_cdp_profile(tmp_p
     assert "--remote-debugging-port=9222" not in launched_cmds[1]
     assert f"--user-data-dir={tmp_path / 'profiles' / 'edge'}" in launched_cmds[1]
     assert "http://127.0.0.1:8000/?token=xyz" in launched_cmds[1]
+
+
+def test_workflow_delete_with_special_chars_and_chat_reset_preserves_data(tmp_path):
+    token = "reset-wf-token"
+    settings = Settings(gemini_api_key="AIzaKey1234567890", db_path=tmp_path / "web_reset.db")
+    app = create_app(
+        settings=settings,
+        browser=_StubBrowser(),
+        brain=_StubBrain(),
+        session_token=token,
+        env_file=tmp_path / ".env",
+    )
+    with TestClient(app) as client:
+        hdrs = _headers(token)
+
+        # 1. Save workflows including one with spaces and a slash, then delete via encoded path
+        r_save1 = client.post(
+            "/api/workflows",
+            headers=hdrs,
+            json={"name": "work/daily check", "goal": "Check daily standup"},
+        )
+        assert r_save1.status_code == 200
+        r_save2 = client.post(
+            "/api/workflows",
+            headers=hdrs,
+            json={"name": "keep-me", "goal": "Keep this workflow"},
+        )
+        assert r_save2.status_code == 200
+
+        r_del = client.delete("/api/workflows/work%2Fdaily%20check", headers=hdrs)
+        assert r_del.status_code == 200
+        assert r_del.json()["deleted"] is True
+        remaining = [w["name"] for w in r_del.json()["workflows"]]
+        assert remaining == ["keep-me"]
+
+        # 2. Seed LLM usage stat & connect WS, then call POST /api/chat/reset
+        runtime = app.state.runtime
+        runtime.memory.record_llm_usage(
+            profile_name="gemini-main",
+            task_id=None,
+            prompt_tokens=300,
+            output_tokens=80,
+            latency_ms=250,
+            status="ok",
+        )
+        initial_state = client.get("/api/state", headers=hdrs).json()
+        old_conv_id = initial_state["conversation_id"]
+
+        with client.websocket_connect("/ws", headers={"origin": "http://127.0.0.1:8000"}) as ws:
+            ws.send_json({"type": "auth", "token": token})
+            assert ws.receive_json()["type"] == "auth_ok"
+            assert ws.receive_json()["type"] == "state_snapshot"
+
+            r_reset = client.post("/api/chat/reset", headers=hdrs, json={"cancel_running": False})
+            assert r_reset.status_code == 200
+            body = r_reset.json()
+            assert body["reset"] is True
+            assert body["conversation_id"] != old_conv_id
+            assert body["active_task"]["status"] == "idle"
+            assert body["active_task"]["task_id"] is None
+
+            evt = ws.receive_json()
+            assert evt["type"] == "chat_reset"
+            assert evt["data"]["conversation_id"] == body["conversation_id"]
+
+        # Workflows and LLM profiles/stats are preserved after chat reset
+        after_state = client.get("/api/state", headers=hdrs).json()
+        assert [w["name"] for w in after_state["workflows"]] == ["keep-me"]
+        assert len(after_state["llms"]["stats"]) == 1
+        assert after_state["llms"]["stats"][0]["total_prompt_tokens"] == 300
+
+        # Confirm dialog in static/index.html uses explicit type="button" & New Chat button exists
+        html = (BASE_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        assert 'id="btn-new-chat"' in html
+        assert 'type="button" id="btn-confirm-danger"' in html
+        assert 'type="button" id="btn-confirm-keep"' in html

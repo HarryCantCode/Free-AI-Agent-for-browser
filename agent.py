@@ -661,7 +661,7 @@ class BrowserAgent:
                     pending_feedback = "You returned 0 actions. Please provide an action or call done/ask_user."
                     continue
 
-                for action_call in decision.actions:
+                for action_idx, action_call in enumerate(decision.actions):
                     if step_count >= self.settings.max_steps:
                         break
                     if self._check_esc_cancel():
@@ -1355,6 +1355,14 @@ class BrowserAgent:
                         current_url = new_url
                         break
 
+                    next_tool = (
+                        str(decision.actions[action_idx + 1].tool).lower()
+                        if action_idx + 1 < len(decision.actions)
+                        else ""
+                    )
+                    if tool == "open_tab" and next_tool == "open_tab":
+                        current_url = new_url
+                        continue
                     if tool in {"goto", "open_tab"} or new_url != current_url:
                         current_url = new_url
                         break
