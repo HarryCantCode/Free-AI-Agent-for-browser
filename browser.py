@@ -29,6 +29,46 @@ class CDPAttachError(RuntimeError):
     """Raised when a browser is listening on the CDP port but Playwright cannot attach."""
 
 
+def _navigate_gracefully(page: Any, url: str, timeout_ms: int = 12000) -> tuple[bool, str]:
+    """Navigate to url without hanging on slow third-party scripts or trackers."""
+    def _is_timeout(exc: Exception) -> bool:
+        return isinstance(exc, (PlaywrightTimeoutError, TimeoutError)) or "timeout" in type(exc).__name__.lower() or "timeout" in str(exc).lower()
+
+    def _is_committed() -> bool:
+        cur = str(getattr(page, "url", "") or "").strip()
+        if cur.startswith(("http://", "https://")) and cur != "about:blank":
+            return True
+        try:
+            ready = str(page.evaluate("() => document.readyState") or "").lower()
+            return ready in {"interactive", "complete"}
+        except Exception:
+            return False
+
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        return True, f"Navigated to {getattr(page, 'url', url) or url}"
+    except Exception as exc:
+        if not _is_timeout(exc):
+            return False, f"Failed to navigate to {url}: {exc}"
+
+        if _is_committed():
+            try:
+                page.wait_for_timeout(400)
+            except Exception:
+                pass
+            return True, f"Navigated to {getattr(page, 'url', url) or url} (background scripts still loading)"
+
+        try:
+            page.goto(url, wait_until="commit", timeout=8000)
+            try:
+                page.wait_for_timeout(400)
+            except Exception:
+                pass
+            return True, f"Navigated to {getattr(page, 'url', url) or url} (background scripts still loading)"
+        except Exception as commit_exc:
+            return False, f"Failed to navigate to {url}: {commit_exc}"
+
+
 def _is_cdp_http_ready(port: int, timeout: float = 1.5) -> bool:
     """Return True if a Chromium CDP /json/version endpoint responds on localhost."""
     try:
@@ -170,6 +210,11 @@ class BrowserController:
             "headless": False,
             "slow_mo": self.settings.action_slow_mo_ms,
             "viewport": None,
+            "args": [
+                "--disable-background-mode",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ],
         }
         if btype == "edge":
             launch_kwargs["channel"] = "msedge"
@@ -233,7 +278,9 @@ class BrowserController:
         self.active_page = page
         self.allowed_pages.append(page)
         if url:
-            page.goto(url, wait_until="domcontentloaded", timeout=15000)
+            ok, detail = _navigate_gracefully(page, url)
+            if not ok:
+                raise RuntimeError(detail)
         return page
 
     def _attach_dialog_listener(self, page: Any) -> None:
@@ -437,11 +484,7 @@ class BrowserController:
             url = str(action.get("url") or "").strip()
             if self.is_protected_url(url):
                 return False, "Cannot navigate the automation tab to the protected Web UI origin."
-            try:
-                page.goto(url, wait_until="domcontentloaded", timeout=15000)
-                return True, f"Navigated to {page.url}"
-            except Exception as exc:
-                return False, f"Failed to navigate to {url}: {exc}"
+            return _navigate_gracefully(page, url)
 
         if tool == "open_tab":
             url = str(action.get("url") or "").strip() or None

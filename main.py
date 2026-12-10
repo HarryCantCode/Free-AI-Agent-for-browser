@@ -7,6 +7,7 @@ import getpass
 import json
 import os
 import sys
+import uuid
 from typing import Literal, Optional
 from urllib.parse import urlparse
 
@@ -899,6 +900,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
             ui.show_commands_hint()
             session_task_id: Optional[int] = None
+            conversation_id = uuid.uuid4().hex[:12]
+            memory.ensure_conversation(conversation_id)
             while True:
                 try:
                     user_prompt = ui.prompt_user()
@@ -914,6 +917,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                     break
                 if lowered in {"/help", "help", "/?"}:
                     ui.show_help()
+                    continue
+                if lowered in {"/new", "/reset"}:
+                    conversation_id = uuid.uuid4().hex[:12]
+                    memory.ensure_conversation(conversation_id)
+                    session_task_id = None
+                    ui.show_connection("Started a new conversation session (fresh context).")
                     continue
                 if lowered == "/tabs":
                     _pick_tab_interactive(browser, ui=ui)
@@ -1146,12 +1155,18 @@ def main(argv: Optional[list[str]] = None) -> int:
 
                 try:
                     if action_mode == "resume" and target_resume_id is not None:
-                        res = agent.run("", resume_task_id=target_resume_id)
+                        res = agent.run("", resume_task_id=target_resume_id, conversation_id=conversation_id)
                     else:
-                        res = agent.run(effective_prompt)
+                        memory.add_conversation_message(conversation_id, "user", effective_prompt)
+                        res = agent.run(effective_prompt, conversation_id=conversation_id)
                     if isinstance(res, dict) and res.get("task_id") is not None:
                         tid_val = int(res["task_id"])
                         session_task_id = None if res.get("status") == "done" else tid_val
+                        summary_txt = str(res.get("summary") or "").strip()
+                        if summary_txt:
+                            memory.add_conversation_message(
+                                conversation_id, "assistant", summary_txt, task_id=tid_val
+                            )
                 except Exception as exc:
                     latest_tasks = memory.list_tasks(limit=1)
                     if latest_tasks and latest_tasks[0].get("status") in {"running", "paused", "cancelled", "failed"}:

@@ -199,7 +199,7 @@ All endpoints return JSON and require valid session token headers. Standard erro
 ### 4.1 State & Settings
 - **`GET /api/state`**
   - Returns full initial state:
-    `{ settings, browser, tabs, active_tab_index, llms, workflows, recent_tasks, active_task }`
+    `{ conversation_id, conversations, messages, settings, browser, tabs, active_tab_index, llms, workflows, recent_tasks, active_task }`
 - **`PATCH /api/settings`**
   - Request body (all fields optional):
     ```json
@@ -291,7 +291,9 @@ All endpoints return JSON and require valid session token headers. Standard erro
   - Returns `{ "cancelling": true, "task_id": int | null }`.
 - **`POST /api/chat/reset`**
   - Request body (optional): `{ "cancel_running": false }`.
-  - Resets the active conversation cleanly (generates a fresh `conversation_id`, detaches active task state, broadcasts `chat_reset`), while preserving saved workflows, LLM profiles & usage stats, user preferences, and SQLite task history. Returns `409` if a task is running and `cancel_running` is `false`.
+  - Creates a brand-new `conversation_id` with an empty session brain while keeping the previous conversation saved in Chat History (and preserving saved workflows, LLM profiles & usage stats, user preferences, and SQLite task history). Returns `409` if a task is running and `cancel_running` is `false`.
+- **`GET /api/conversations` / `GET /api/conversations/{conversation_id}` / `POST /api/conversations/{conversation_id}/select` / `DELETE /api/conversations/{conversation_id}`**
+  - List, inspect, switch active chat session (broadcasts `conversation_loaded`), or delete a saved conversation and its messages.
 - **`POST /api/tasks/respond`**
   - Resolves a pending interactive prompt (`confirm`, `ask_user`, or `manual_pause`):
     ```json

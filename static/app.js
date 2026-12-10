@@ -112,6 +112,8 @@
       stats: [],
     },
     workflows: [],
+    conversations: [],
+    conversationId: "",
     recentTasks: [],
     activeTask: {
       running: false,
@@ -178,6 +180,8 @@
     workflowsSummary: document.getElementById("workflows-summary"),
     workflowsContainer: document.getElementById("workflows-container"),
     btnSaveWorkflow: document.getElementById("btn-save-workflow"),
+    chatHistorySummary: document.getElementById("chat-history-summary"),
+    chatHistoryContainer: document.getElementById("chat-history-container"),
     recentTasksSummary: document.getElementById("recent-tasks-summary"),
     recentTasksContainer: document.getElementById("recent-tasks-container"),
 
@@ -1074,6 +1078,90 @@
     el.workflowsContainer.replaceChildren(list);
   }
 
+  function renderConversations() {
+    if (!el.chatHistoryContainer) return;
+    const convs = Array.isArray(state.conversations) ? state.conversations : [];
+    if (el.chatHistorySummary) {
+      el.chatHistorySummary.textContent = `Chats (${convs.length})`;
+    }
+    if (convs.length === 0) {
+      el.chatHistoryContainer.replaceChildren(
+        createEl("p", "empty-state-text", "No saved conversations yet.")
+      );
+      return;
+    }
+
+    const list = createEl("ul", "entity-list");
+    for (const c of convs) {
+      const isActive = Boolean(state.conversationId && c.id === state.conversationId);
+      const li = createEl("li", isActive ? "entity-card entity-card--active" : "entity-card");
+
+      const head = createEl("div", "entity-head");
+      head.appendChild(createEl("span", "entity-title", c.title || "New Conversation"));
+      if (isActive) {
+        head.appendChild(createEl("span", "badge badge--info", "Active"));
+      } else {
+        head.appendChild(createEl("span", "badge badge--neutral", `${c.message_count || 0} msgs`));
+      }
+      li.appendChild(head);
+
+      if (c.preview) {
+        li.appendChild(createEl("p", "entity-sub truncate-line", c.preview));
+      }
+
+      const actions = createEl("div", "entity-actions");
+      if (!isActive) {
+        const openBtn = createEl("button", "btn btn--secondary btn--xs", "Open");
+        openBtn.type = "button";
+        openBtn.disabled = Boolean(state.activeTask.running);
+        openBtn.addEventListener("click", () => selectConversation(c.id));
+        actions.appendChild(openBtn);
+      }
+
+      const delBtn = createEl("button", "btn btn--ghost btn--xs", "Delete");
+      delBtn.type = "button";
+      delBtn.disabled = Boolean(state.activeTask.running && isActive);
+      delBtn.addEventListener("click", () => confirmDeleteConversation(c.id, c.title || "New Conversation"));
+      actions.appendChild(delBtn);
+
+      li.appendChild(actions);
+      list.appendChild(li);
+    }
+    el.chatHistoryContainer.replaceChildren(list);
+  }
+
+  function restoreConversationMessages(messages) {
+    for (const child of Array.from(el.chatFeed.children)) {
+      if (child !== el.chatEmptyState) {
+        child.remove();
+      }
+    }
+    const list = Array.isArray(messages) ? messages : [];
+    if (list.length === 0) {
+      if (el.chatEmptyState) el.chatEmptyState.hidden = false;
+      return;
+    }
+    if (el.chatEmptyState) el.chatEmptyState.hidden = true;
+    for (const m of list) {
+      const role = m.role || "assistant";
+      const content = String(m.content || "");
+      if (!content) continue;
+      if (role === "user") {
+        appendUserMessage(content);
+      } else if (role === "assistant") {
+        appendSummaryCard({
+          task_id: m.task_id ?? "",
+          status: "done",
+          elapsed_sec: 0,
+          stats: { total: 0, ok: 0, error: 0, rejected: 0, skipped: 0, issues: [] },
+          summary_text: content,
+        });
+      } else {
+        appendStepNotice("info", content);
+      }
+    }
+  }
+
   function renderRecentTasks() {
     const tasks = Array.isArray(state.recentTasks) ? state.recentTasks : [];
     if (el.recentTasksSummary) {
@@ -1394,11 +1482,14 @@
       return;
     }
     try {
-      await apiFetch("/api/chat/reset", {
+      const res = await apiFetch("/api/chat/reset", {
         method: "POST",
         body: { cancel_running: Boolean(cancelRunning) },
       });
+      if (typeof res?.conversation_id === "string") state.conversationId = res.conversation_id;
+      if (Array.isArray(res?.conversations)) state.conversations = res.conversations;
       resetChatFeedUI();
+      renderConversations();
       showToast("Started a new conversation.", "ok");
     } catch (err) {
       showToast(err.message || "Failed to reset chat.", "error");
@@ -1757,6 +1848,8 @@
 
   function applyStateSnapshot(snap) {
     if (!snap || typeof snap !== "object") return;
+    if (typeof snap.conversation_id === "string") state.conversationId = snap.conversation_id;
+    if (Array.isArray(snap.conversations)) state.conversations = snap.conversations;
     if (snap.settings) state.settings = { ...state.settings, ...snap.settings };
     if (snap.browser) state.browser = { ...state.browser, ...snap.browser };
     if (Array.isArray(snap.tabs)) state.tabs = snap.tabs;
@@ -1769,9 +1862,14 @@
     renderSettings();
     renderBrowserAndTabs();
     renderLlmsAndStats();
+    renderConversations();
     renderWorkflows();
     renderRecentTasks();
     renderActiveTaskState();
+
+    if (Array.isArray(snap.messages)) {
+      restoreConversationMessages(snap.messages);
+    }
 
     if (state.activeTask.pending_prompt) {
       const pp = state.activeTask.pending_prompt;
@@ -1812,6 +1910,19 @@
       case "workflows_updated":
         if (Array.isArray(data.workflows)) state.workflows = data.workflows;
         renderWorkflows();
+        break;
+      case "conversations_updated":
+        if (typeof data.conversation_id === "string") state.conversationId = data.conversation_id;
+        if (Array.isArray(data.conversations)) state.conversations = data.conversations;
+        renderConversations();
+        break;
+      case "conversation_loaded":
+        if (typeof data.conversation_id === "string") state.conversationId = data.conversation_id;
+        if (Array.isArray(data.conversations)) state.conversations = data.conversations;
+        if (data.active_task) state.activeTask = { ...state.activeTask, ...data.active_task };
+        renderConversations();
+        renderActiveTaskState();
+        restoreConversationMessages(data.messages || []);
         break;
       case "tasks_updated":
         if (Array.isArray(data.recent_tasks)) state.recentTasks = data.recent_tasks;
@@ -1902,7 +2013,10 @@
         markPromptCardResolved(String(data.prompt_id || ""), data.resolution || "Done");
         break;
       case "chat_reset":
+        if (typeof data.conversation_id === "string") state.conversationId = data.conversation_id;
+        if (Array.isArray(data.conversations)) state.conversations = data.conversations;
         resetChatFeedUI();
+        renderConversations();
         break;
       case "task_finished":
         el.liveStatusBar.hidden = true;
@@ -2160,6 +2274,47 @@
     el.btnConfirmDanger.textContent = confirmLabel;
     state.pendingConfirmAction = onConfirm;
     el.confirmActionDialog.showModal();
+  }
+
+  async function selectConversation(conversationId) {
+    try {
+      const res = await apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}/select`, {
+        method: "POST",
+      });
+      if (typeof res?.conversation_id === "string") state.conversationId = res.conversation_id;
+      if (Array.isArray(res?.conversations)) state.conversations = res.conversations;
+      if (res?.active_task) state.activeTask = { ...state.activeTask, ...res.active_task };
+      renderConversations();
+      renderActiveTaskState();
+      restoreConversationMessages(res?.messages || []);
+      if (isNarrowViewport()) closeMobileDrawers();
+    } catch (err) {
+      showToast(err.message || "Could not switch conversation.", "error");
+    }
+  }
+
+  function confirmDeleteConversation(conversationId, title) {
+    openDestructiveConfirm({
+      title: `Delete chat "${title}"?`,
+      body: `This permanently deletes "${title}" and its messages from SQLite chat history.`,
+      confirmLabel: "Delete Chat",
+      onConfirm: async () => {
+        try {
+          const res = await apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}`, {
+            method: "DELETE",
+          });
+          if (typeof res?.conversation_id === "string") state.conversationId = res.conversation_id;
+          if (Array.isArray(res?.conversations)) state.conversations = res.conversations;
+          renderConversations();
+          if (Array.isArray(res?.messages)) {
+            restoreConversationMessages(res.messages);
+          }
+          showToast(`Deleted chat '${title}'.`, "ok");
+        } catch (err) {
+          showToast(err.message || "Failed to delete chat.", "error");
+        }
+      },
+    });
   }
 
   function confirmDeleteWorkflow(name) {

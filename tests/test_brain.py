@@ -585,3 +585,25 @@ def test_build_user_prompt_reasoning_mode_on_vs_off():
     assert "MEMORY & REASONING CONTEXT" not in prompt_off
     assert "Used Statements tab" not in prompt_off
     assert "REASONING MODE: OFF" in prompt_off
+
+
+def test_build_user_prompt_includes_conversation_history():
+    settings = Settings(gemini_api_key="test-key")
+    brain = GeminiBrain(settings, client=_FakeClient([]))
+    prompt = brain.build_user_prompt(
+        goal="Open 4 more like that",
+        progress_summary="",
+        recent_actions=[],
+        snapshot_text="URL: https://www.youtube.com/watch?v=123",
+        conversation_history={
+            "messages": [
+                {"role": "user", "content": "Play a Taylor Swift song on YouTube"},
+                {"role": "assistant", "content": "Playing Love Story in Tab 1."},
+            ],
+            "session_facts": ["[fact] Artist: Taylor Swift"],
+        },
+    )
+    assert "CONVERSATION HISTORY (CURRENT CHAT SESSION" in prompt
+    assert "User: Play a Taylor Swift song on YouTube" in prompt
+    assert "Assistant: Playing Love Story in Tab 1." in prompt
+    assert "Session Fact: [fact] Artist: Taylor Swift" in prompt

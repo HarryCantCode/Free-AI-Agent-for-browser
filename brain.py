@@ -451,6 +451,7 @@ class GeminiBrain:
         resume_anchor: Optional[dict[str, Any]] = None,
         reasoning_mode: bool = True,
         reasoning_context: Optional[dict[str, Any]] = None,
+        conversation_history: Optional[dict[str, Any]] = None,
     ) -> str:
         """Assemble a compact, pruned prompt with pinned goal, resume anchor, and untrusted webpage isolation."""
         pref_lines = (
@@ -477,6 +478,18 @@ class GeminiBrain:
             f"SAVED PREFERENCES:\n{pref_lines}",
             f"PROGRESS SO FAR: {progress_summary or 'Just started'}",
         ]
+        if conversation_history:
+            conv_lines: list[str] = []
+            for turn in conversation_history.get("messages") or []:
+                role_label = "User" if turn.get("role") == "user" else "Assistant"
+                conv_lines.append(f"- {role_label}: {turn.get('content', '')}")
+            for fact in conversation_history.get("session_facts") or []:
+                conv_lines.append(f"- Session Fact: {fact}")
+            if conv_lines:
+                parts.append(
+                    "CONVERSATION HISTORY (CURRENT CHAT SESSION — 1 continuous brain; resolve follow-ups like 'more like that', 'change it', or 'second one' from here):\n"
+                    + "\n".join(conv_lines)
+                )
         if resume_anchor:
             parts.append(
                 "RESUMING INTERRUPTED TASK (STRICT RESUME ANCHOR — NEVER DRIFT):\n"
@@ -1055,6 +1068,7 @@ class GeminiBrain:
         goal: str,
         open_tabs: Optional[list[dict[str, Any]]] = None,
         preferences: Optional[dict[str, str]] = None,
+        conversation_history: Optional[dict[str, Any]] = None,
         on_status: Optional[Callable[[str], None]] = None,
         interrupt_check: Optional[Callable[[], bool]] = None,
     ) -> TaskPlan:
@@ -1074,8 +1088,20 @@ class GeminiBrain:
                 )
             tab_block = "\n".join(tab_lines)
 
+        conv_block = ""
+        if conversation_history:
+            conv_lines = []
+            for turn in conversation_history.get("messages") or []:
+                role_label = "User" if turn.get("role") == "user" else "Assistant"
+                conv_lines.append(f"- {role_label}: {turn.get('content', '')}")
+            for fact in conversation_history.get("session_facts") or []:
+                conv_lines.append(f"- Session Fact: {fact}")
+            if conv_lines:
+                conv_block = "\n\nCONVERSATION HISTORY (CURRENT CHAT SESSION):\n" + "\n".join(conv_lines)
+
         plan_prompt = (
-            f"USER PROMPT TO VERIFY: {goal}\n\n"
+            f"USER PROMPT TO VERIFY: {goal}"
+            f"{conv_block}\n\n"
             f"SAVED PREFERENCES:\n{pref_lines}\n\n"
             f"OPEN BROWSER TABS:\n{tab_block}"
         )
@@ -1108,6 +1134,7 @@ class GeminiBrain:
         resume_anchor: Optional[dict[str, Any]] = None,
         reasoning_mode: bool = True,
         reasoning_context: Optional[dict[str, Any]] = None,
+        conversation_history: Optional[dict[str, Any]] = None,
         visual_jpeg: Optional[bytes] = None,
         task_id: Optional[int] = None,
         on_status: Optional[Callable[[str], None]] = None,
@@ -1128,6 +1155,7 @@ class GeminiBrain:
             resume_anchor=resume_anchor,
             reasoning_mode=reasoning_mode,
             reasoning_context=reasoning_context,
+            conversation_history=conversation_history,
         )
         decision: AgentDecision = self._request_structured(
             schema_cls=AgentDecision,

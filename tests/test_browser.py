@@ -389,3 +389,93 @@ def test_browser_captures_native_js_confirm_dialog_without_hanging():
 
         browser.close()
 
+
+def test_navigate_gracefully_handles_timeouts_commit_fallback_and_network_errors():
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+    from browser import _navigate_gracefully
+
+    # 1. Normal fast load
+    class _FastPage:
+        url = "about:blank"
+
+        def goto(self, url, wait_until="domcontentloaded", timeout=12000):
+            self.url = url
+
+    ok1, msg1 = _navigate_gracefully(_FastPage(), "https://example.com")
+    assert ok1 is True
+    assert "Navigated to https://example.com" in msg1
+
+    # 2. Timeout after URL committed (slow third-party script spinning) -> graceful success
+    class _SpinningPage:
+        url = "about:blank"
+        waited = 0
+
+        def goto(self, url, wait_until="domcontentloaded", timeout=12000):
+            self.url = url
+            raise PlaywrightTimeoutError("Timeout 12000ms exceeded")
+
+        def wait_for_timeout(self, ms):
+            self.waited += ms
+
+    sp = _SpinningPage()
+    ok2, msg2 = _navigate_gracefully(sp, "https://slow-site.example/page")
+    assert ok2 is True
+    assert "background scripts still loading" in msg2
+    assert sp.waited == 400
+
+    # 3. Timeout before commit -> falls back to wait_until='commit'
+    class _CommitFallbackPage:
+        url = "about:blank"
+        calls = []
+
+        def goto(self, url, wait_until="domcontentloaded", timeout=12000):
+            self.calls.append(wait_until)
+            if wait_until == "domcontentloaded":
+                raise PlaywrightTimeoutError("Timeout before commit")
+            self.url = url
+
+        def evaluate(self, _expr):
+            return "loading"
+
+        def wait_for_timeout(self, _ms):
+            pass
+
+    cfp = _CommitFallbackPage()
+    ok3, msg3 = _navigate_gracefully(cfp, "https://heavy.example")
+    assert ok3 is True
+    assert cfp.calls == ["domcontentloaded", "commit"]
+    assert "background scripts still loading" in msg3
+
+    # 4. Real network error (non-timeout) -> clean failure
+    class _BrokenPage:
+        url = "about:blank"
+
+        def goto(self, url, wait_until="domcontentloaded", timeout=12000):
+            raise RuntimeError("net::ERR_NAME_NOT_RESOLVED")
+
+    ok4, msg4 = _navigate_gracefully(_BrokenPage(), "https://nonexistent.invalid")
+    assert ok4 is False
+    assert "ERR_NAME_NOT_RESOLVED" in msg4
+
+
+def test_launch_persistent_includes_disable_background_mode_flags(tmp_path):
+    captured_kwargs = {}
+
+    class _FakeChromium:
+        def launch_persistent_context(self, **kwargs):
+            captured_kwargs.update(kwargs)
+            return object()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+    settings = Settings(default_browser="edge", profiles_dir=tmp_path / "profiles")
+    ctrl = BrowserController(settings)
+    ctrl._playwright = _FakePW()  # type: ignore[assignment]
+    ctrl.launch_persistent("edge")
+
+    assert "--disable-background-mode" in captured_kwargs["args"]
+    assert "--no-first-run" in captured_kwargs["args"]
+    assert "--no-default-browser-check" in captured_kwargs["args"]
+    assert captured_kwargs["channel"] == "msedge"
+

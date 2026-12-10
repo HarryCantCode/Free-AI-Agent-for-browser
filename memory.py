@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -50,6 +51,7 @@ class MemoryStore:
                     step_count INTEGER NOT NULL DEFAULT 0,
                     progress_summary TEXT NOT NULL DEFAULT '',
                     stop_reason TEXT NOT NULL DEFAULT '',
+                    conversation_id TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -131,6 +133,22 @@ class MemoryStore:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS conversation_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
+                    content TEXT NOT NULL,
+                    task_id INTEGER,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_action_history_task_id
                     ON action_history(task_id);
 
@@ -145,12 +163,15 @@ class MemoryStore:
 
                 CREATE INDEX IF NOT EXISTS idx_scratchpad_task_id
                     ON scratchpad(task_id);
+
+                CREATE INDEX IF NOT EXISTS idx_conversation_messages_cid
+                    ON conversation_messages(conversation_id, id);
                 """
             )
         self._migrate_tasks_table()
 
     def _migrate_tasks_table(self) -> None:
-        """Safely migrate legacy tasks tables to include stop_reason and 'abandoned' status."""
+        """Safely migrate legacy tasks tables to include stop_reason, conversation_id, and 'abandoned' status."""
         row = self._conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
         ).fetchone()
@@ -163,10 +184,18 @@ class MemoryStore:
         }
         needs_stop_reason = "stop_reason" not in cols
         needs_abandoned = "'abandoned'" not in ddl
+        needs_conv_id = "conversation_id" not in cols
+
         if not needs_stop_reason and not needs_abandoned:
+            if needs_conv_id:
+                with self._conn:
+                    self._conn.execute(
+                        "ALTER TABLE tasks ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''"
+                    )
             return
 
         stop_expr = "COALESCE(stop_reason, '')" if "stop_reason" in cols else "''"
+        conv_expr = "COALESCE(conversation_id, '')" if "conversation_id" in cols else "''"
         self._conn.execute("PRAGMA foreign_keys = OFF;")
         try:
             with self._conn:
@@ -182,17 +211,18 @@ class MemoryStore:
                         step_count INTEGER NOT NULL DEFAULT 0,
                         progress_summary TEXT NOT NULL DEFAULT '',
                         stop_reason TEXT NOT NULL DEFAULT '',
+                        conversation_id TEXT NOT NULL DEFAULT '',
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     );
 
                     INSERT INTO tasks_new (
                         id, goal, browser, trust_mode, status, current_url,
-                        step_count, progress_summary, stop_reason, created_at, updated_at
+                        step_count, progress_summary, stop_reason, conversation_id, created_at, updated_at
                     )
                     SELECT
                         id, goal, browser, trust_mode, status, current_url,
-                        step_count, progress_summary, {stop_expr}, created_at, updated_at
+                        step_count, progress_summary, {stop_expr}, {conv_expr}, created_at, updated_at
                     FROM tasks;
 
                     DROP TABLE tasks;
@@ -208,15 +238,16 @@ class MemoryStore:
         browser: str,
         trust_mode: str,
         current_url: str = "",
+        conversation_id: str = "",
     ) -> int:
         now = _utc_now_iso()
         with self._conn:
             cur = self._conn.execute(
                 """
-                INSERT INTO tasks (goal, browser, trust_mode, status, current_url, step_count, progress_summary, created_at, updated_at)
-                VALUES (?, ?, ?, 'running', ?, 0, '', ?, ?)
+                INSERT INTO tasks (goal, browser, trust_mode, status, current_url, step_count, progress_summary, conversation_id, created_at, updated_at)
+                VALUES (?, ?, ?, 'running', ?, 0, '', ?, ?, ?)
                 """,
-                (goal, browser, trust_mode, current_url, now, now),
+                (goal, browser, trust_mode, current_url, conversation_id, now, now),
             )
             return int(cur.lastrowid)
 
@@ -1072,6 +1103,214 @@ class MemoryStore:
             cur = self._conn.execute(
                 "DELETE FROM workflows WHERE name = ?",
                 (name.strip().lower(),),
+            )
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Persistent Conversations ("1 Chat Session = 1 Continuous Brain")
+    # ------------------------------------------------------------------
+
+    def create_conversation(
+        self,
+        conversation_id: Optional[str] = None,
+        title: str = "",
+    ) -> str:
+        cid = (conversation_id or "").strip() or uuid.uuid4().hex[:12]
+        now = _utc_now_iso()
+        cleaned_title = title.strip()[:120]
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO conversations (id, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (cid, cleaned_title, now, now),
+            )
+        return cid
+
+    def ensure_conversation(self, conversation_id: str, title: str = "") -> str:
+        cid = conversation_id.strip() or uuid.uuid4().hex[:12]
+        now = _utc_now_iso()
+        cleaned_title = title.strip()[:120]
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO conversations (id, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (cid, cleaned_title, now, now),
+            )
+        return cid
+
+    def get_conversation(self, conversation_id: str) -> Optional[dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM conversations WHERE id = ?",
+            (conversation_id.strip(),),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def add_conversation_message(
+        self,
+        conversation_id: str,
+        role: str,
+        content: str,
+        task_id: Optional[int] = None,
+    ) -> int:
+        cid = self.ensure_conversation(conversation_id)
+        cleaned_role = role.strip().lower()
+        if cleaned_role not in {"user", "assistant", "system"}:
+            cleaned_role = "system"
+        cleaned_content = (content or "").strip()
+        if not cleaned_content:
+            return 0
+        now = _utc_now_iso()
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO conversation_messages (conversation_id, role, content, task_id, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (cid, cleaned_role, cleaned_content, task_id, now),
+            )
+            if cleaned_role == "user":
+                conv_row = self._conn.execute(
+                    "SELECT title FROM conversations WHERE id = ?",
+                    (cid,),
+                ).fetchone()
+                if conv_row is not None and not str(conv_row["title"] or "").strip():
+                    auto_title = " ".join(cleaned_content.split())[:80]
+                    self._conn.execute(
+                        "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                        (auto_title, now, cid),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                        (now, cid),
+                    )
+            else:
+                self._conn.execute(
+                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                    (now, cid),
+                )
+            return int(cur.lastrowid)
+
+    def list_conversations(self, limit: int = 30) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT
+                c.id,
+                c.title,
+                c.created_at,
+                c.updated_at,
+                COUNT(m.id) AS message_count,
+                COALESCE(
+                    (
+                        SELECT content
+                        FROM conversation_messages cm
+                        WHERE cm.conversation_id = c.id
+                        ORDER BY cm.id DESC
+                        LIMIT 1
+                    ),
+                    ''
+                ) AS preview
+            FROM conversations c
+            LEFT JOIN conversation_messages m ON m.conversation_id = c.id
+            GROUP BY c.id
+            ORDER BY c.updated_at DESC, c.created_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["title"] = str(item.get("title") or "").strip() or "New Conversation"
+            item["preview"] = " ".join(str(item.get("preview") or "").split())[:100]
+            item["message_count"] = int(item.get("message_count") or 0)
+            results.append(item)
+        return results
+
+    def get_conversation_messages(
+        self,
+        conversation_id: str,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM (
+                SELECT id, conversation_id, role, content, task_id, created_at
+                FROM conversation_messages
+                WHERE conversation_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+            ) sub
+            ORDER BY id ASC
+            """,
+            (conversation_id.strip(), limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_conversation_context(
+        self,
+        conversation_id: str,
+        max_turns: int = 8,
+    ) -> dict[str, Any]:
+        """Return compact recent user/assistant turns + session facts for one continuous chat brain."""
+        cid = (conversation_id or "").strip()
+        if not cid:
+            return {"messages": [], "session_facts": []}
+
+        msg_rows = self._conn.execute(
+            """
+            SELECT * FROM (
+                SELECT id, role, content, task_id, created_at
+                FROM conversation_messages
+                WHERE conversation_id = ? AND role IN ('user', 'assistant')
+                ORDER BY id DESC
+                LIMIT ?
+            ) sub
+            ORDER BY id ASC
+            """,
+            (cid, max(1, max_turns)),
+        ).fetchall()
+        messages = [
+            {
+                "role": str(r["role"]),
+                "content": str(r["content"] or "")[:400],
+                "task_id": r["task_id"],
+            }
+            for r in msg_rows
+        ]
+
+        fact_rows = self._conn.execute(
+            """
+            SELECT DISTINCT tn.category, tn.content
+            FROM task_notes tn
+            JOIN tasks t ON t.id = tn.task_id
+            WHERE t.conversation_id = ?
+              AND tn.category IN ('fact', 'rule')
+              AND tn.content NOT LIKE 'Original goal:%'
+            ORDER BY tn.id DESC
+            LIMIT 8
+            """,
+            (cid,),
+        ).fetchall()
+        session_facts = [
+            f"[{r['category']}] {str(r['content'] or '')[:180]}"
+            for r in reversed(fact_rows)
+            if str(r["content"] or "").strip()
+        ]
+        return {
+            "messages": messages,
+            "session_facts": session_facts,
+        }
+
+    def delete_conversation(self, conversation_id: str) -> bool:
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM conversations WHERE id = ?",
+                (conversation_id.strip(),),
             )
             return cur.rowcount > 0
 

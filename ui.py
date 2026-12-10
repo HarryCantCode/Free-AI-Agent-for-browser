@@ -308,7 +308,7 @@ class TerminalUI:
         print(
             "  "
             + self.style.dim(
-                "Commands: /help  continue  /resume  /llm  /stats  /workflow  /run  /tabs  /read  /a11y  /js  /cdp  /scrape  /data  /memory  /trust  /speed  /reason  /reload  /quit"
+                "Commands: /help  /new  continue  /resume  /llm  /stats  /workflow  /run  /tabs  /read  /a11y  /js  /cdp  /scrape  /data  /memory  /trust  /speed  /reason  /reload  /quit"
             )
         )
         print(
@@ -319,6 +319,7 @@ class TerminalUI:
         """Render a clean table describing every interactive CLI command and what it is for."""
         rows = [
             ["/help", "Show this list of commands and what each one is for."],
+            ["/new | /reset", "Start a fresh conversation session (clears current chat brain; keeps SQLite history)."],
             ["continue | /resume [id]", "Resume the latest unfinished/failed task (or a specific task ID) from its saved checkpoint."],
             ["/llm add|list|use|remove", "Manage LLM API profiles (Gemini, Groq, OpenRouter, Ollama, Custom) with smoke tests."],
             ["/stats", "Show per-LLM token usage, call counts, 429 rate limits, and average latency."],

@@ -102,7 +102,9 @@ def open_web_ui_in_agent_browser(
                 str(exe),
                 f"--remote-debugging-port={settings.cdp_port}",
                 f"--user-data-dir={profile_dir}",
+                "--disable-background-mode",
                 "--no-first-run",
+                "--no-default-browser-check",
                 launch_url,
             ]
             mode_desc = f"launched unified {settings.default_browser} (CDP :{settings.cdp_port})"
@@ -628,7 +630,11 @@ class WebAgentRuntime:
         self._browser_connected = browser is not None and getattr(browser, "connection_mode", None) is not None
         self._browser_error = ""
         self._cached_tabs: list[dict[str, Any]] = []
-        self._conversation_id: str = uuid.uuid4().hex[:12]
+        existing_convs = self.memory.list_conversations(limit=1)
+        if existing_convs:
+            self._conversation_id: str = str(existing_convs[0]["id"])
+        else:
+            self._conversation_id = self.memory.create_conversation()
 
         self._active_task: dict[str, Any] = {
             "running": False,
@@ -879,8 +885,11 @@ class WebAgentRuntime:
 
     def get_full_state(self, *, refresh_tabs: bool = False) -> dict[str, Any]:
         tabs_payload = self.get_tabs_payload(refresh=refresh_tabs)
+        conv_id = self._conversation_id
         return {
-            "conversation_id": self._conversation_id,
+            "conversation_id": conv_id,
+            "conversations": self.memory.list_conversations(limit=30),
+            "messages": self.memory.get_conversation_messages(conv_id, limit=100),
             "settings": self.get_settings_snapshot(),
             "browser": tabs_payload["browser"],
             "tabs": tabs_payload["tabs"],
@@ -892,6 +901,15 @@ class WebAgentRuntime:
         }
 
     # --- Broadcast Helpers ---
+
+    def broadcast_conversations_updated(self) -> None:
+        self.ws_manager.broadcast_threadsafe(
+            "conversations_updated",
+            {
+                "conversation_id": self._conversation_id,
+                "conversations": self.memory.list_conversations(limit=30),
+            },
+        )
 
     def broadcast_settings_updated(self) -> None:
         self.ws_manager.broadcast_threadsafe("settings_updated", {"settings": self.get_settings_snapshot()})
@@ -1046,6 +1064,7 @@ class WebAgentRuntime:
         *,
         goal: str = "",
         resume_task_id: Optional[int] = None,
+        conversation_id: str = "",
         workflow_start_url: str = "",
         workflow_trust_mode: str = "",
     ) -> None:
@@ -1054,6 +1073,7 @@ class WebAgentRuntime:
             self.settings.trust_mode = workflow_trust_mode  # type: ignore[assignment]
             self.broadcast_settings_updated()
 
+        conv_id = conversation_id or self._conversation_id
         try:
             if not self._browser_connected and getattr(self.browser, "connection_mode", None) is None:
                 self._connect_browser_sync(mode="auto")
@@ -1072,9 +1092,13 @@ class WebAgentRuntime:
                 memory=self.memory,
                 ui=self.ui,
             )
-            res = agent.run(goal, resume_task_id=resume_task_id)
+            res = agent.run(goal, resume_task_id=resume_task_id, conversation_id=conv_id)
             if isinstance(res, dict) and res.get("task_id") is not None:
-                self.on_task_finished(task_id=int(res["task_id"]), final_status=str(res.get("status", "done")))
+                tid = int(res["task_id"])
+                self.on_task_finished(task_id=tid, final_status=str(res.get("status", "done")))
+                summary_txt = str(res.get("summary") or "").strip()
+                if summary_txt and conv_id:
+                    self.memory.add_conversation_message(conv_id, "assistant", summary_txt, task_id=tid)
         except UserCancelRequested:
             tid = self.active_task_id
             with self._state_lock:
@@ -1125,6 +1149,7 @@ class WebAgentRuntime:
                 pass
             self.broadcast_tasks_updated()
             self.broadcast_llms_updated()
+            self.broadcast_conversations_updated()
 
     def handle_slash_command(self, raw_cmd: str) -> dict[str, Any]:
         """Handle optional CLI-style utility slash commands typed into the web chat box."""
@@ -1248,15 +1273,19 @@ class WebAgentRuntime:
             self.broadcast_tasks_updated()
 
         with self._state_lock:
+            conv_id = self._conversation_id
             self._active_task["running"] = True
             self._active_task["goal"] = cleaned
             self._active_task["status"] = "running"
             self._active_task["pending_prompt"] = None
+        self.memory.add_conversation_message(conv_id, "user", cleaned)
+        self.broadcast_conversations_updated()
         self.ui.reset_for_task()
 
         self._executor.submit(
             self._run_agent_worker,
             goal=cleaned,
+            conversation_id=conv_id,
             workflow_start_url=workflow_start_url,
             workflow_trust_mode=workflow_trust_mode,
         )
@@ -1312,7 +1341,7 @@ class WebAgentRuntime:
             self.ui.request_cancel()
 
         with self._state_lock:
-            self._conversation_id = uuid.uuid4().hex[:12]
+            self._conversation_id = self.memory.create_conversation()
             self._active_task = {
                 "running": False,
                 "task_id": None,
@@ -1325,18 +1354,91 @@ class WebAgentRuntime:
             }
             conv_id = self._conversation_id
 
+        convs = self.memory.list_conversations(limit=30)
         payload = {
             "reset": True,
             "conversation_id": conv_id,
+            "conversations": convs,
+            "messages": [],
             "active_task": self.get_active_task_snapshot(),
         }
         self.ws_manager.broadcast_threadsafe(
             "chat_reset",
             {
                 "conversation_id": conv_id,
+                "conversations": convs,
+                "messages": [],
                 "active_task": payload["active_task"],
             },
         )
+        return payload
+
+    def select_conversation(self, conversation_id: str) -> dict[str, Any]:
+        if self.is_task_running():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot switch conversations while a task is actively running.",
+            )
+        cid = conversation_id.strip()
+        conv = self.memory.get_conversation(cid)
+        if conv is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Conversation {cid!r} not found.")
+        with self._state_lock:
+            self._conversation_id = cid
+            self._active_task = {
+                "running": False,
+                "task_id": None,
+                "goal": "",
+                "status": "idle",
+                "step_count": 0,
+                "understood_goal": "",
+                "checklist": [],
+                "pending_prompt": None,
+            }
+        msgs = self.memory.get_conversation_messages(cid, limit=100)
+        convs = self.memory.list_conversations(limit=30)
+        payload = {
+            "conversation_id": cid,
+            "conversation": conv,
+            "messages": msgs,
+            "conversations": convs,
+            "active_task": self.get_active_task_snapshot(),
+        }
+        self.ws_manager.broadcast_threadsafe("conversation_loaded", payload)
+        return payload
+
+    def delete_conversation(self, conversation_id: str) -> dict[str, Any]:
+        cid = conversation_id.strip()
+        if self.is_task_running() and cid == self._conversation_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot delete the active conversation while a task is running.",
+            )
+        if not self.memory.delete_conversation(cid):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Conversation {cid!r} not found.")
+
+        switched = False
+        if cid == self._conversation_id:
+            switched = True
+            remaining = self.memory.list_conversations(limit=1)
+            if remaining:
+                self._conversation_id = str(remaining[0]["id"])
+            else:
+                self._conversation_id = self.memory.create_conversation()
+
+        convs = self.memory.list_conversations(limit=30)
+        msgs = self.memory.get_conversation_messages(self._conversation_id, limit=100)
+        payload = {
+            "deleted": True,
+            "conversation_id": self._conversation_id,
+            "conversations": convs,
+            "messages": msgs,
+            "active_task": self.get_active_task_snapshot(),
+        }
+        if switched:
+            self.ws_manager.broadcast_threadsafe("conversation_loaded", payload)
+        else:
+            self.broadcast_conversations_updated()
         return payload
 
     # --- Settings & LLM Profile Management ---
@@ -1708,6 +1810,31 @@ def create_app(
     @app.post("/api/chat/reset", dependencies=[Depends(require_auth)])
     async def api_reset_chat(req: Optional[ChatResetRequest] = None):
         return runtime.reset_chat(cancel_running=bool(req.cancel_running) if req is not None else False)
+
+    @app.get("/api/conversations", dependencies=[Depends(require_auth)])
+    async def api_list_conversations(limit: int = 30):
+        return {
+            "conversation_id": runtime._conversation_id,
+            "conversations": runtime.memory.list_conversations(limit=max(1, min(limit, 100))),
+        }
+
+    @app.get("/api/conversations/{conversation_id}", dependencies=[Depends(require_auth)])
+    async def api_get_conversation(conversation_id: str):
+        conv = runtime.memory.get_conversation(conversation_id)
+        if conv is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Conversation {conversation_id!r} not found.")
+        return {
+            "conversation": conv,
+            "messages": runtime.memory.get_conversation_messages(conversation_id, limit=100),
+        }
+
+    @app.post("/api/conversations/{conversation_id}/select", dependencies=[Depends(require_auth)])
+    async def api_select_conversation(conversation_id: str):
+        return runtime.select_conversation(conversation_id)
+
+    @app.delete("/api/conversations/{conversation_id}", dependencies=[Depends(require_auth)])
+    async def api_delete_conversation(conversation_id: str):
+        return runtime.delete_conversation(conversation_id)
 
     @app.post("/api/tasks/respond", dependencies=[Depends(require_auth)])
     async def api_respond_prompt(req: PromptRespondRequest):

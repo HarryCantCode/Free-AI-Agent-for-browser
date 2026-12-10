@@ -179,7 +179,13 @@ class BrowserAgent:
                     f"  - Step {issue['step_num']} ({issue['result']}): {issue['error_msg'] or issue['action_json']}"
                 )
 
-    def run(self, goal: str, *, resume_task_id: Optional[int] = None) -> dict[str, Any]:
+    def run(
+        self,
+        goal: str,
+        *,
+        resume_task_id: Optional[int] = None,
+        conversation_id: str = "",
+    ) -> dict[str, Any]:
         start_time = time.monotonic()
         active_url = ""
         try:
@@ -193,6 +199,8 @@ class BrowserAgent:
             if existing is None:
                 raise ValueError(f"Task #{resume_task_id} was not found in SQLite memory.")
             task_id = int(existing["id"])
+            if not conversation_id:
+                conversation_id = str(existing.get("conversation_id") or "")
             goal = str(existing["goal"])
             step_count = int(existing["step_count"])
             progress_summary = str(existing["progress_summary"])
@@ -250,6 +258,7 @@ class BrowserAgent:
                 browser=self.settings.default_browser,
                 trust_mode=self.settings.trust_mode,
                 current_url=active_url,
+                conversation_id=conversation_id,
             )
             step_count = 0
             progress_summary = ""
@@ -295,10 +304,14 @@ class BrowserAgent:
                         open_tabs_plan = None
                 self.ui.status("Verifying prompt and creating execution checklist...")
                 try:
+                    conv_ctx_plan: Optional[dict[str, Any]] = None
+                    if conversation_id and hasattr(self.memory, "get_conversation_context"):
+                        conv_ctx_plan = self.memory.get_conversation_context(conversation_id, max_turns=8)
                     plan = self.brain.plan_task(
                         goal=goal,
                         open_tabs=open_tabs_plan,
                         preferences=self.memory.get_all_preferences(),
+                        conversation_history=conv_ctx_plan,
                         on_status=self.ui.status,
                         interrupt_check=self._check_esc_cancel,
                     )
@@ -580,6 +593,9 @@ class BrowserAgent:
                         goal=goal,
                         current_url=snapshot.url,
                     )
+                conv_ctx: Optional[dict[str, Any]] = None
+                if conversation_id and hasattr(self.memory, "get_conversation_context"):
+                    conv_ctx = self.memory.get_conversation_context(conversation_id, max_turns=8)
 
                 try:
                     decision = self.brain.decide(
@@ -596,6 +612,7 @@ class BrowserAgent:
                         resume_anchor=resume_anchor,
                         reasoning_mode=self.settings.reasoning_mode,
                         reasoning_context=reasoning_context,
+                        conversation_history=conv_ctx,
                         visual_jpeg=current_visual_jpeg,
                         task_id=task_id,
                         on_status=self.ui.status,

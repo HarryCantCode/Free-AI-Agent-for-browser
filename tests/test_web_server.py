@@ -558,5 +558,57 @@ def test_workflow_delete_with_special_chars_and_chat_reset_preserves_data(tmp_pa
         # Confirm dialog in static/index.html uses explicit type="button" & New Chat button exists
         html = (BASE_DIR / "static" / "index.html").read_text(encoding="utf-8")
         assert 'id="btn-new-chat"' in html
+        assert 'id="chat-history-container"' in html
         assert 'type="button" id="btn-confirm-danger"' in html
         assert 'type="button" id="btn-confirm-keep"' in html
+
+
+def test_web_conversations_persist_switch_and_delete(tmp_path):
+    token = "conv-token"
+    settings = Settings(gemini_api_key="AIzaKey1234567890", db_path=tmp_path / "web_conv.db")
+    app = create_app(
+        settings=settings,
+        browser=_StubBrowser(),
+        brain=_StubBrain(),
+        session_token=token,
+        env_file=tmp_path / ".env",
+    )
+    with TestClient(app) as client:
+        hdrs = _headers(token)
+        runtime = app.state.runtime
+        conv1 = runtime._conversation_id
+        runtime.memory.add_conversation_message(conv1, "user", "First chat message")
+        runtime.memory.add_conversation_message(conv1, "assistant", "First chat reply")
+
+        # New Chat creates a fresh conversation while keeping conv1 in Chat History
+        r_reset = client.post("/api/chat/reset", headers=hdrs, json={"cancel_running": False})
+        assert r_reset.status_code == 200
+        conv2 = r_reset.json()["conversation_id"]
+        assert conv2 != conv1
+        runtime.memory.add_conversation_message(conv2, "user", "Second chat message")
+
+        r_list = client.get("/api/conversations", headers=hdrs)
+        assert r_list.status_code == 200
+        ids = [c["id"] for c in r_list.json()["conversations"]]
+        assert conv1 in ids and conv2 in ids
+
+        # Switch back to conv1 -> restores its messages
+        r_sel = client.post(f"/api/conversations/{conv1}/select", headers=hdrs)
+        assert r_sel.status_code == 200
+        assert r_sel.json()["conversation_id"] == conv1
+        assert [m["content"] for m in r_sel.json()["messages"]] == [
+            "First chat message",
+            "First chat reply",
+        ]
+
+        # GET /api/state includes active conversation_id, conversations, and messages
+        r_state = client.get("/api/state", headers=hdrs)
+        assert r_state.status_code == 200
+        assert r_state.json()["conversation_id"] == conv1
+        assert len(r_state.json()["messages"]) == 2
+
+        # Delete conv2
+        r_del = client.delete(f"/api/conversations/{conv2}", headers=hdrs)
+        assert r_del.status_code == 200
+        assert r_del.json()["deleted"] is True
+        assert conv2 not in [c["id"] for c in r_del.json()["conversations"]]

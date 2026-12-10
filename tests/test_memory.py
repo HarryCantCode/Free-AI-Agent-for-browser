@@ -287,3 +287,37 @@ def test_get_reasoning_context_recalls_past_lessons_scratchpad_and_recent_reason
         assert len(ctx["past_lessons"]) == 1
         assert ctx["past_lessons"][0]["task_id"] == old_tid
         assert any("Statements tab" in n for n in ctx["past_lessons"][0]["notes"])
+
+
+def test_conversation_history_crud_context_and_cascade_delete(tmp_path):
+    with MemoryStore(tmp_path / "conv_history.db") as store:
+        cid1 = store.create_conversation(title="")
+        store.add_conversation_message(cid1, "user", "Play 1 YouTube song by Taylor Swift")
+        t1 = store.create_task(
+            "Play 1 YouTube song by Taylor Swift", "edge", "balanced", conversation_id=cid1
+        )
+        store.add_task_note(t1, "fact", "Playing Love Story in Tab 1")
+        store.add_conversation_message(cid1, "assistant", "Started Love Story in Tab 1.", task_id=t1)
+        store.add_conversation_message(cid1, "user", "Open 4 more like that")
+
+        convs = store.list_conversations()
+        assert len(convs) == 1
+        assert convs[0]["id"] == cid1
+        assert convs[0]["title"].startswith("Play 1 YouTube song")
+        assert convs[0]["message_count"] == 3
+
+        ctx = store.get_conversation_context(cid1, max_turns=8)
+        assert len(ctx["messages"]) == 3
+        assert ctx["messages"][-1]["content"] == "Open 4 more like that"
+        assert any("Playing Love Story in Tab 1" in f for f in ctx["session_facts"])
+
+        # Separate conversation is isolated
+        cid2 = store.create_conversation()
+        store.add_conversation_message(cid2, "user", "Check Gmail inbox")
+        ctx2 = store.get_conversation_context(cid2, max_turns=8)
+        assert len(ctx2["messages"]) == 1
+        assert ctx2["session_facts"] == []
+
+        assert store.delete_conversation(cid1) is True
+        assert store.get_conversation_messages(cid1) == []
+        assert [c["id"] for c in store.list_conversations()] == [cid2]

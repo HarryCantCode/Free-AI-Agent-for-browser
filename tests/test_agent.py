@@ -1277,3 +1277,39 @@ def test_agent_batches_consecutive_open_tab_calls_and_stops_before_click(tmp_pat
     # Click after open_tab was NOT executed blindly on stale snapshot
     assert not any(a.get("tool") == "click" for a in browser.executed)
     memory.close()
+
+
+def test_agent_run_injects_conversation_history_for_same_session(tmp_path):
+    settings = Settings(gemini_api_key="k", trust_mode="balanced", db_path=tmp_path / "m_conv.db")
+    memory = MemoryStore(settings.db_path)
+    cid = memory.create_conversation()
+    memory.add_conversation_message(cid, "user", "Play a Lo-fi beats video on YouTube")
+    t_prev = memory.create_task("Play a Lo-fi beats video on YouTube", "edge", "balanced", conversation_id=cid)
+    memory.add_task_note(t_prev, "fact", "Playing Lo-fi beats in Tab 1")
+    memory.add_conversation_message(cid, "assistant", "Opened Lo-fi beats in Tab 1.", task_id=t_prev)
+
+    brain = _FakeBrain(
+        [
+            AgentDecision(
+                reason="Open 2 more Lo-fi beats videos",
+                progress_update="Done",
+                actions=[ActionCall(tool="done", summary="Opened 2 more Lo-fi tabs.")],
+            )
+        ]
+    )
+    agent = BrowserAgent(
+        settings=settings,
+        browser=_FakeBrowser("https://www.youtube.com/watch?v=lofi1"),
+        distiller=_FakeDistiller([_snap("https://www.youtube.com/watch?v=lofi1", "h1")]),
+        brain=brain,
+        safety=SafetyGuard(),
+        memory=memory,
+        ui=_FakeUI(),
+    )
+    res = agent.run("Open 2 more like that", conversation_id=cid)
+    assert res["status"] == "done"
+    conv_hist = brain.calls[0]["conversation_history"]
+    assert conv_hist is not None
+    assert any("Lo-fi beats" in m["content"] for m in conv_hist["messages"])
+    assert any("Playing Lo-fi beats in Tab 1" in f for f in conv_hist["session_facts"])
+    memory.close()
