@@ -21,7 +21,7 @@ from typing import Any, Literal, Optional
 from urllib.parse import unquote, urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -270,14 +270,16 @@ class WebUI:
         self._pending_prompt_id: Optional[str] = None
         self._pending_kind: Optional[str] = None
         self._pending_result: Optional[tuple[str, str]] = None
+        self._task_conversation_id: str = ""
 
-    def reset_for_task(self) -> None:
+    def reset_for_task(self, conversation_id: str = "") -> None:
         self._cancel_requested.clear()
         with self._prompt_lock:
             self._pending_event = None
             self._pending_prompt_id = None
             self._pending_kind = None
             self._pending_result = None
+            self._task_conversation_id = conversation_id.strip()
 
     def request_cancel(self) -> None:
         self._cancel_requested.set()
@@ -527,6 +529,12 @@ class WebUI:
         summary_text: str,
     ) -> None:
         self.runtime.on_task_finished(task_id=task_id, final_status=status)
+        with self._prompt_lock:
+            task_conv_id = self._task_conversation_id
+        conv_id = task_conv_id or self.runtime.active_conversation_id
+        if conv_id:
+            msg_text = (summary_text or "").strip() or f"Task #{task_id} {status}."
+            self.runtime.memory.add_conversation_message(conv_id, "assistant", msg_text, task_id=task_id)
         self.runtime.ws_manager.broadcast_threadsafe(
             "task_finished",
             {
@@ -539,6 +547,7 @@ class WebUI:
         )
         self.runtime.broadcast_tasks_updated()
         self.runtime.broadcast_llms_updated()
+        self.runtime.broadcast_conversations_updated()
 
     def confirm(
         self, prompt: str
@@ -675,6 +684,11 @@ class WebAgentRuntime:
         return self.brain
 
     # --- Active Task State Helpers ---
+
+    @property
+    def active_conversation_id(self) -> str:
+        with self._state_lock:
+            return self._conversation_id
 
     @property
     def active_task_id(self) -> Optional[int]:
@@ -888,7 +902,7 @@ class WebAgentRuntime:
         conv_id = self._conversation_id
         return {
             "conversation_id": conv_id,
-            "conversations": self.memory.list_conversations(limit=30),
+            "conversations": self.memory.list_conversations(limit=30, include_empty_id=conv_id),
             "messages": self.memory.get_conversation_messages(conv_id, limit=100),
             "settings": self.get_settings_snapshot(),
             "browser": tabs_payload["browser"],
@@ -907,7 +921,9 @@ class WebAgentRuntime:
             "conversations_updated",
             {
                 "conversation_id": self._conversation_id,
-                "conversations": self.memory.list_conversations(limit=30),
+                "conversations": self.memory.list_conversations(
+                    limit=30, include_empty_id=self._conversation_id
+                ),
             },
         )
 
@@ -1095,16 +1111,18 @@ class WebAgentRuntime:
             res = agent.run(goal, resume_task_id=resume_task_id, conversation_id=conv_id)
             if isinstance(res, dict) and res.get("task_id") is not None:
                 tid = int(res["task_id"])
-                self.on_task_finished(task_id=tid, final_status=str(res.get("status", "done")))
-                summary_txt = str(res.get("summary") or "").strip()
-                if summary_txt and conv_id:
-                    self.memory.add_conversation_message(conv_id, "assistant", summary_txt, task_id=tid)
+                final_status = str(res.get("status", "done"))
+                self.on_task_finished(task_id=tid, final_status=final_status)
         except UserCancelRequested:
             tid = self.active_task_id
             with self._state_lock:
                 self._active_task["running"] = False
                 self._active_task["status"] = "cancelled"
                 self._active_task["pending_prompt"] = None
+            if conv_id:
+                self.memory.add_conversation_message(
+                    conv_id, "assistant", "Task cancelled by user.", task_id=tid
+                )
             self.ws_manager.broadcast_threadsafe(
                 "task_finished",
                 {
@@ -1117,10 +1135,13 @@ class WebAgentRuntime:
             )
         except Exception as exc:
             tid = self.active_task_id
+            err_summary = f"Stopped due to {type(exc).__name__}: {exc}"
             with self._state_lock:
                 self._active_task["running"] = False
                 self._active_task["status"] = "failed"
                 self._active_task["pending_prompt"] = None
+            if conv_id:
+                self.memory.add_conversation_message(conv_id, "assistant", err_summary, task_id=tid)
             self.ws_manager.broadcast_threadsafe(
                 "error",
                 {"code": type(exc).__name__, "message": str(exc)},
@@ -1132,7 +1153,7 @@ class WebAgentRuntime:
                     "status": "failed",
                     "elapsed_sec": 0.0,
                     "stats": {"total": 0, "ok": 0, "error": 1, "rejected": 0, "skipped": 0, "issues": []},
-                    "summary_text": f"Stopped due to {type(exc).__name__}: {exc}",
+                    "summary_text": err_summary,
                 },
             )
         finally:
@@ -1153,28 +1174,38 @@ class WebAgentRuntime:
 
     def handle_slash_command(self, raw_cmd: str) -> dict[str, Any]:
         """Handle optional CLI-style utility slash commands typed into the web chat box."""
-        lowered = raw_cmd.strip().lower()
+        conv_id = self._conversation_id
+        cleaned_cmd = raw_cmd.strip()
+        lowered = cleaned_cmd.lower()
+
+        def _finish_slash(msg: str) -> dict[str, Any]:
+            if conv_id:
+                self.memory.add_conversation_message(conv_id, "user", cleaned_cmd)
+                self.memory.add_conversation_message(conv_id, "assistant", msg)
+                self.broadcast_conversations_updated()
+            return {"started": False, "command_handled": True, "message": msg}
+
         if lowered.startswith("/recall") or lowered.startswith("/memory"):
-            parts = raw_cmd.strip().split(maxsplit=1)
+            parts = cleaned_cmd.split(maxsplit=1)
             query = parts[1].strip() if len(parts) == 2 else ""
             recalled = self.memory.search_memory(query=query, limit=25)
             self.ui.show_memory_recall(recalled)
-            return {"started": False, "command_handled": True, "message": f"Recalled memory for query={query!r}."}
+            return _finish_slash(f"Recalled memory for query={query!r}.")
 
         if lowered.startswith("/data"):
-            parts = raw_cmd.strip().split()
+            parts = cleaned_cmd.split()
             req_tid = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
             req_limit = max(1, min(int(parts[2]), 200)) if len(parts) >= 3 and parts[2].isdigit() else 30
             found_tid, stored = self.memory.get_latest_scraped_items(limit=req_limit, task_id=req_tid)
             if not stored:
                 self.ui.warn("No scraped data stored in SQLite yet.")
-                return {"started": False, "command_handled": True, "message": "No scraped data found."}
+                return _finish_slash("No scraped data found.")
             self.ui.show_records(f"Stored Scraped Data (Task #{found_tid} — {len(stored)} items)", stored, limit=req_limit)
-            return {"started": False, "command_handled": True, "message": f"Displayed {len(stored)} scraped items."}
+            return _finish_slash(f"Displayed {len(stored)} scraped items.")
 
         if lowered == "/reload":
             self.reload_settings()
-            return {"started": False, "command_handled": True, "message": "Reloaded .env settings and LLM providers."}
+            return _finish_slash("Reloaded .env settings and LLM providers.")
 
         if lowered in {"/read", "/a11y"} or lowered.startswith(("/js ", "/cdp ", "/scrape")):
             if self.is_task_running():
@@ -1193,7 +1224,7 @@ class WebAgentRuntime:
                     self.ui.info(ax_text[:3000])
                     return "Read CDP Accessibility Tree."
                 if lowered.startswith("/js "):
-                    script = raw_cmd.strip().split(maxsplit=1)[1].strip()
+                    script = cleaned_cmd.split(maxsplit=1)[1].strip()
                     ok_js, js_out = self.browser.execute_js(script)
                     if ok_js:
                         self.ui.info(f"JS result:\n{js_out[:3000]}")
@@ -1201,14 +1232,14 @@ class WebAgentRuntime:
                     self.ui.warn(js_out)
                     return js_out
                 if lowered.startswith("/cdp "):
-                    parts = raw_cmd.strip().split(maxsplit=2)
+                    parts = cleaned_cmd.split(maxsplit=2)
                     method = parts[1].strip()
                     params = json.loads(parts[2].strip()) if len(parts) == 3 and parts[2].strip() else None
                     res = self.browser.send_cdp(method, params)
                     self.ui.info(f"CDP {method}:\n{json.dumps(res, indent=2, ensure_ascii=False, default=str)[:3000]}")
                     return f"Executed CDP {method}."
                 if lowered.startswith("/scrape"):
-                    parts = raw_cmd.strip().split()
+                    parts = cleaned_cmd.split()
                     mode = parts[1].lower() if len(parts) >= 2 else "auto"
                     fmt = parts[2].lower() if len(parts) >= 3 else "csv"
                     fname = parts[3] if len(parts) >= 4 else "scraped_data"
@@ -1237,13 +1268,13 @@ class WebAgentRuntime:
 
             try:
                 msg = self._executor.submit(_exec_browser_cmd).result(timeout=30.0)
-                return {"started": False, "command_handled": True, "message": msg}
+                return _finish_slash(msg)
             except Exception as exc:
                 self.ui.warn(f"Command failed: {exc}")
-                return {"started": False, "command_handled": True, "message": str(exc)}
+                return _finish_slash(str(exc))
 
         self.ui.warn(f"Unknown slash command: {raw_cmd}. Use the UI controls or type a normal task prompt.")
-        return {"started": False, "command_handled": True, "message": f"Unknown slash command: {raw_cmd}"}
+        return _finish_slash(f"Unknown slash command: {raw_cmd}")
 
     def start_task(
         self,
@@ -1280,7 +1311,7 @@ class WebAgentRuntime:
             self._active_task["pending_prompt"] = None
         self.memory.add_conversation_message(conv_id, "user", cleaned)
         self.broadcast_conversations_updated()
-        self.ui.reset_for_task()
+        self.ui.reset_for_task(conversation_id=conv_id)
 
         self._executor.submit(
             self._run_agent_worker,
@@ -1317,13 +1348,21 @@ class WebAgentRuntime:
                 )
 
         with self._state_lock:
+            conv_id = self._conversation_id
             self._active_task["running"] = True
             self._active_task["task_id"] = target_id
             self._active_task["status"] = "running"
             self._active_task["pending_prompt"] = None
-        self.ui.reset_for_task()
+        self.memory.add_conversation_message(conv_id, "user", f"Resumed task #{target_id}", task_id=target_id)
+        self.broadcast_conversations_updated()
+        self.ui.reset_for_task(conversation_id=conv_id)
 
-        self._executor.submit(self._run_agent_worker, goal="", resume_task_id=target_id)
+        self._executor.submit(
+            self._run_agent_worker,
+            goal="",
+            resume_task_id=target_id,
+            conversation_id=conv_id,
+        )
         return {"started": True, "task_id": target_id}
 
     def cancel_active_task(self) -> dict[str, Any]:
@@ -1341,7 +1380,9 @@ class WebAgentRuntime:
             self.ui.request_cancel()
 
         with self._state_lock:
-            self._conversation_id = self.memory.create_conversation()
+            existing_msgs = self.memory.get_conversation_messages(self._conversation_id, limit=1)
+            if existing_msgs:
+                self._conversation_id = self.memory.create_conversation()
             self._active_task = {
                 "running": False,
                 "task_id": None,
@@ -1354,7 +1395,7 @@ class WebAgentRuntime:
             }
             conv_id = self._conversation_id
 
-        convs = self.memory.list_conversations(limit=30)
+        convs = self.memory.list_conversations(limit=30, include_empty_id=conv_id)
         payload = {
             "reset": True,
             "conversation_id": conv_id,
@@ -1396,7 +1437,7 @@ class WebAgentRuntime:
                 "pending_prompt": None,
             }
         msgs = self.memory.get_conversation_messages(cid, limit=100)
-        convs = self.memory.list_conversations(limit=30)
+        convs = self.memory.list_conversations(limit=30, include_empty_id=cid)
         payload = {
             "conversation_id": cid,
             "conversation": conv,
@@ -1426,7 +1467,7 @@ class WebAgentRuntime:
             else:
                 self._conversation_id = self.memory.create_conversation()
 
-        convs = self.memory.list_conversations(limit=30)
+        convs = self.memory.list_conversations(limit=30, include_empty_id=self._conversation_id)
         msgs = self.memory.get_conversation_messages(self._conversation_id, limit=100)
         payload = {
             "deleted": True,
@@ -1617,7 +1658,7 @@ class WebAgentRuntime:
                 self._executor.submit(self.browser.close).result(timeout=5.0)
             except Exception:
                 pass
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        self._executor.shutdown(wait=True, cancel_futures=True)
         if self._owns_memory:
             try:
                 self.memory.close()
@@ -1668,6 +1709,7 @@ def create_app(
             runtime.shutdown()
 
     app = FastAPI(title="Personal Browser AI Agent Web UI", lifespan=lifespan)
+    boot_id = uuid.uuid4().hex[:8]
     app.state.session_token = token
     app.state.runtime = runtime
 
@@ -1677,6 +1719,10 @@ def create_app(
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
         return response
 
     def _extract_token(request: Request) -> str:
@@ -1703,7 +1749,10 @@ def create_app(
         index_path = STATIC_DIR / "index.html"
         if not index_path.exists():
             return JSONResponse({"detail": "static/index.html not found."}, status_code=404)
-        return FileResponse(str(index_path), media_type="text/html; charset=utf-8")
+        html = index_path.read_text(encoding="utf-8")
+        html = html.replace('href="/static/styles.css"', f'href="/static/styles.css?v={boot_id}"')
+        html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={boot_id}"')
+        return HTMLResponse(content=html, media_type="text/html; charset=utf-8")
 
     # --- State & Settings ---
 
@@ -1815,7 +1864,10 @@ def create_app(
     async def api_list_conversations(limit: int = 30):
         return {
             "conversation_id": runtime._conversation_id,
-            "conversations": runtime.memory.list_conversations(limit=max(1, min(limit, 100))),
+            "conversations": runtime.memory.list_conversations(
+                limit=max(1, min(limit, 100)),
+                include_empty_id=runtime._conversation_id,
+            ),
         }
 
     @app.get("/api/conversations/{conversation_id}", dependencies=[Depends(require_auth)])

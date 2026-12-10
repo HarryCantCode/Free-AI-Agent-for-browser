@@ -1195,9 +1195,20 @@ class MemoryStore:
                 )
             return int(cur.lastrowid)
 
-    def list_conversations(self, limit: int = 30) -> list[dict[str, Any]]:
+    def list_conversations(
+        self,
+        limit: int = 30,
+        *,
+        include_empty_id: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        having_clause = (
+            "HAVING COUNT(m.id) > 0 OR c.id = ?"
+            if include_empty_id
+            else "HAVING COUNT(m.id) > 0"
+        )
+        params: tuple[Any, ...] = (include_empty_id.strip(), limit) if include_empty_id else (limit,)
         rows = self._conn.execute(
-            """
+            f"""
             SELECT
                 c.id,
                 c.title,
@@ -1217,10 +1228,11 @@ class MemoryStore:
             FROM conversations c
             LEFT JOIN conversation_messages m ON m.conversation_id = c.id
             GROUP BY c.id
+            {having_clause}
             ORDER BY c.updated_at DESC, c.created_at DESC
             LIMIT ?
             """,
-            (limit,),
+            params,
         ).fetchall()
         results: list[dict[str, Any]] = []
         for r in rows:

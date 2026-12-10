@@ -531,6 +531,7 @@ def test_workflow_delete_with_special_chars_and_chat_reset_preserves_data(tmp_pa
         )
         initial_state = client.get("/api/state", headers=hdrs).json()
         old_conv_id = initial_state["conversation_id"]
+        runtime.memory.add_conversation_message(old_conv_id, "user", "Seeded prompt before reset")
 
         with client.websocket_connect("/ws", headers={"origin": "http://127.0.0.1:8000"}) as ws:
             ws.send_json({"type": "auth", "token": token})
@@ -612,3 +613,135 @@ def test_web_conversations_persist_switch_and_delete(tmp_path):
         assert r_del.status_code == 200
         assert r_del.json()["deleted"] is True
         assert conv2 not in [c["id"] for c in r_del.json()["conversations"]]
+
+
+def test_chat_history_persists_slash_failed_resumed_and_avoids_empty_duplicates(tmp_path):
+    token = "persist-gaps-token"
+    settings = Settings(gemini_api_key="AIzaKey1234567890", db_path=tmp_path / "web_persist.db")
+
+    class _FailThenSucceedBrain(_StubBrain):
+        def __init__(self):
+            super().__init__()
+            self._calls = 0
+
+        def decide(self, **kwargs):
+            self._calls += 1
+            if self._calls == 1:
+                raise RuntimeError("Transient boom")
+            return AgentDecision(
+                reason="Resumed and finished",
+                progress_update="Done",
+                actions=[ActionCall(tool="done", summary="Resumed task completed.")],
+            )
+
+    app = create_app(
+        settings=settings,
+        browser=_StubBrowser("https://example.com"),
+        distiller=_StubDistiller([_snap("https://example.com", "p1"), _snap("https://example.com", "p1")]),
+        brain=_FailThenSucceedBrain(),
+        session_token=token,
+        env_file=tmp_path / ".env",
+    )
+    with TestClient(app) as client:
+        hdrs = _headers(token)
+        runtime = app.state.runtime
+        empty_id = runtime._conversation_id
+
+        # 1. Calling /api/chat/reset while already on an empty conversation reuses it (no duplicate empty rows)
+        r_reset_empty = client.post("/api/chat/reset", headers=hdrs, json={"cancel_running": False})
+        assert r_reset_empty.status_code == 200
+        assert r_reset_empty.json()["conversation_id"] == empty_id
+        assert len(r_reset_empty.json()["conversations"]) == 1
+
+        # 2. Slash command /recall persists both user & assistant messages
+        r_slash = client.post("/api/tasks/start", headers=hdrs, json={"goal": "/recall test"})
+        assert r_slash.status_code == 200
+        msgs_after_slash = runtime.memory.get_conversation_messages(empty_id)
+        assert [m["role"] for m in msgs_after_slash] == ["user", "assistant"]
+        assert msgs_after_slash[0]["content"] == "/recall test"
+
+        # 3. Reset after real messages creates a brand-new conversation while keeping the old one saved
+        r_reset_new = client.post("/api/chat/reset", headers=hdrs, json={"cancel_running": False})
+        assert r_reset_new.status_code == 200
+        conv2 = r_reset_new.json()["conversation_id"]
+        assert conv2 != empty_id
+
+        # 4. Run a failing task -> failure message is persisted; then resume -> resume & completion persisted
+        with client.websocket_connect("/ws", headers={"origin": "http://127.0.0.1:8000"}) as ws:
+            ws.send_json({"type": "auth", "token": token})
+            assert ws.receive_json()["type"] == "auth_ok"
+            assert ws.receive_json()["type"] == "state_snapshot"
+
+            assert client.post("/api/tasks/start", headers=hdrs, json={"goal": "Check portal"}).status_code == 200
+            for _ in range(25):
+                if ws.receive_json()["type"] == "task_finished":
+                    break
+
+            failed_msgs = runtime.memory.get_conversation_messages(conv2)
+            assert any("Stopped due to RuntimeError" in m["content"] for m in failed_msgs)
+
+            # Resume the failed task
+            r_res = client.post("/api/tasks/resume", headers=hdrs, json={})
+            assert r_res.status_code == 200
+            for _ in range(25):
+                if ws.receive_json()["type"] == "task_finished":
+                    break
+
+            resumed_msgs = runtime.memory.get_conversation_messages(conv2)
+            assert any(m["content"].startswith("Resumed task #") for m in resumed_msgs)
+            assert any("Resumed task completed." in m["content"] for m in resumed_msgs)
+
+        # Verify GET /api/conversations returns both saved sessions with accurate counts & preview
+        convs = client.get("/api/conversations", headers=hdrs).json()["conversations"]
+        assert {c["id"] for c in convs} == {empty_id, conv2}
+        conv2_meta = next(c for c in convs if c["id"] == conv2)
+        assert conv2_meta["title"] == "Check portal"
+        assert conv2_meta["message_count"] >= 4
+        assert "Resumed task completed." in conv2_meta["preview"]
+
+
+def test_no_store_cache_headers_and_task_conversation_id_race_guard(tmp_path):
+    token = "cache-race-token"
+    settings = Settings(gemini_api_key="AIzaKey1234567890", db_path=tmp_path / "web_cache_race.db")
+    app = create_app(
+        settings=settings,
+        browser=_StubBrowser(),
+        brain=_StubBrain(),
+        session_token=token,
+        env_file=tmp_path / ".env",
+    )
+    with TestClient(app) as client:
+        # 1. No-store cache headers & cache-busted static asset links
+        r_idx = client.get("/")
+        assert r_idx.status_code == 200
+        assert "no-store" in r_idx.headers.get("cache-control", "")
+        assert "/static/app.js?v=" in r_idx.text
+        assert "/static/styles.css?v=" in r_idx.text
+
+        r_js = client.get("/static/app.js")
+        assert r_js.status_code == 200
+        assert "no-store" in r_js.headers.get("cache-control", "")
+
+        # 2. Task-to-conversation race guard: summary writes to task's conv_id even after New Chat reset
+        runtime = app.state.runtime
+        conv_a = runtime._conversation_id
+        runtime.memory.add_conversation_message(conv_a, "user", "Task A prompt")
+        tid = runtime.memory.create_task("Task A prompt", "edge", "balanced", conversation_id=conv_a)
+        runtime.ui.reset_for_task(conversation_id=conv_a)
+
+        # Simulate user switching/resetting to a brand-new conversation conv_b before summary fires
+        conv_b = runtime.memory.create_conversation()
+        runtime._conversation_id = conv_b
+
+        runtime.ui.show_task_summary(
+            task_id=tid,
+            status="done",
+            elapsed_sec=1.0,
+            stats={"total": 1, "ok": 1, "error": 0, "rejected": 0, "skipped": 0, "issues": []},
+            summary_text="Task A finished cleanly.",
+        )
+
+        msgs_a = runtime.memory.get_conversation_messages(conv_a)
+        msgs_b = runtime.memory.get_conversation_messages(conv_b)
+        assert any("Task A finished cleanly." in m["content"] for m in msgs_a)
+        assert msgs_b == []

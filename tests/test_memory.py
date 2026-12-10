@@ -313,6 +313,10 @@ def test_conversation_history_crud_context_and_cascade_delete(tmp_path):
 
         # Separate conversation is isolated
         cid2 = store.create_conversation()
+        # Orphaned 0-message conversation is filtered out unless include_empty_id is specified
+        assert [c["id"] for c in store.list_conversations()] == [cid1]
+        assert cid2 in [c["id"] for c in store.list_conversations(include_empty_id=cid2)]
+
         store.add_conversation_message(cid2, "user", "Check Gmail inbox")
         ctx2 = store.get_conversation_context(cid2, max_turns=8)
         assert len(ctx2["messages"]) == 1

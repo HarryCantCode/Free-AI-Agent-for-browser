@@ -1139,10 +1139,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                         if not ok_wf_nav:
                             ui.warn(f"Workflow start_url navigation warning: {nav_msg}")
                     try:
-                        res = agent.run(str(wf["goal"]))
+                        memory.add_conversation_message(
+                            conversation_id, "user", f"/run {wf_name}: {wf['goal']}"
+                        )
+                        res = agent.run(str(wf["goal"]), conversation_id=conversation_id)
                         if isinstance(res, dict) and res.get("task_id") is not None:
                             tid_val = int(res["task_id"])
                             session_task_id = None if res.get("status") == "done" else tid_val
+                            summary_txt = str(res.get("summary") or "").strip() or f"Task #{tid_val} {res.get('status', 'done')}."
+                            memory.add_conversation_message(
+                                conversation_id, "assistant", summary_txt, task_id=tid_val
+                            )
                     finally:
                         settings.trust_mode = prev_trust
                     continue
