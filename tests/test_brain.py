@@ -607,3 +607,35 @@ def test_build_user_prompt_includes_conversation_history():
     assert "User: Play a Taylor Swift song on YouTube" in prompt
     assert "Assistant: Playing Love Story in Tab 1." in prompt
     assert "Session Fact: [fact] Artist: Taylor Swift" in prompt
+
+
+def test_build_user_prompt_renders_site_playbook_and_fts5_memories():
+    settings = Settings(gemini_api_key="test-key")
+    brain = GeminiBrain(settings, client=_FakeClient([]))
+    prompt = brain.build_user_prompt(
+        goal="Message Alice on Messenger",
+        progress_summary="",
+        recent_actions=[],
+        snapshot_text="URL: https://www.facebook.com/messages/",
+        reasoning_mode=True,
+        reasoning_context={
+            "site_playbook": [
+                {
+                    "domain": "facebook.com",
+                    "tip": "Use Search Messenger instead of scrolling.",
+                    "success_count": 3,
+                }
+            ],
+            "relevant_memories": [
+                {
+                    "source_type": "note",
+                    "task_id": 7,
+                    "content": "Alice prefers concise bullet replies.",
+                }
+            ],
+        },
+    )
+    assert "Site Playbook (learned from past tasks on facebook.com):" in prompt
+    assert "Use Search Messenger instead of scrolling. (verified 3x)" in prompt
+    assert "Relevant Past Memory (FTS5 relevance match):" in prompt
+    assert "[Task #7] Alice prefers concise bullet replies." in prompt

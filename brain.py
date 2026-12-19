@@ -543,6 +543,13 @@ class GeminiBrain:
 
         if reasoning_mode and reasoning_context:
             ctx_lines: list[str] = []
+            site_playbook = reasoning_context.get("site_playbook") or []
+            if site_playbook:
+                pb_domain = str(site_playbook[0].get("domain") or "this site")
+                ctx_lines.append(f"Site Playbook (learned from past tasks on {pb_domain}):")
+                for item in site_playbook:
+                    hits = item.get("success_count", 1)
+                    ctx_lines.append(f"  - {item.get('tip', '')} (verified {hits}x)")
             past_lessons = reasoning_context.get("past_lessons") or []
             if past_lessons:
                 ctx_lines.append("Past Task Lessons (similar site/goal):")
@@ -558,6 +565,12 @@ class GeminiBrain:
                     ctx_lines.append(line)
                     for note in lesson.get("notes") or []:
                         ctx_lines.append(f"      note: {note}")
+            rel_memories = reasoning_context.get("relevant_memories") or []
+            if rel_memories:
+                ctx_lines.append("Relevant Past Memory (FTS5 relevance match):")
+                for mem in rel_memories:
+                    tid_label = f"Task #{mem['task_id']}" if mem.get("task_id") else mem.get("source_type", "memory")
+                    ctx_lines.append(f"  - [{tid_label}] {mem.get('content', '')}")
             scratchpad = reasoning_context.get("scratchpad") or {}
             if scratchpad:
                 ctx_lines.append("Task Scratchpad Notes:")

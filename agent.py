@@ -705,6 +705,10 @@ class BrowserAgent:
                             self.memory.add_task_note(
                                 task_id, "fact", f"Outcome: {final_summary[:220]}"
                             )
+                        if hasattr(self.memory, "learn_playbook_from_task"):
+                            self.memory.learn_playbook_from_task(
+                                task_id, current_url, final_summary, succeeded=True
+                            )
                         self.memory.update_task(
                             task_id,
                             status="done",

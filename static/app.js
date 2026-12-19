@@ -300,16 +300,33 @@
   function showToast(message, variant = "info", durationMs = 3500) {
     const toast = document.createElement("div");
     toast.className = "toast" + (variant === "error" ? " toast--error" : variant === "ok" ? " toast--ok" : "");
-    toast.textContent = String(message || "");
+    toast.setAttribute("role", variant === "error" ? "alert" : "status");
+
+    const textEl = document.createElement("span");
+    textEl.className = "toast-text";
+    textEl.textContent = String(message || "");
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "toast-dismiss";
+    closeBtn.setAttribute("aria-label", "Dismiss notification");
+    closeBtn.textContent = "×";
+
+    const timer = window.setTimeout(() => {
+      toast.remove();
+    }, durationMs);
+    closeBtn.addEventListener("click", () => {
+      window.clearTimeout(timer);
+      toast.remove();
+    });
+
+    toast.append(textEl, closeBtn);
     el.toastRegion.appendChild(toast);
     if (variant === "error") {
       announceAlert(message);
     } else {
       announcePolite(message);
     }
-    window.setTimeout(() => {
-      toast.remove();
-    }, durationMs);
   }
 
   function formatNumber(val) {

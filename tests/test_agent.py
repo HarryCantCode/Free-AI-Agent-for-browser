@@ -1313,3 +1313,58 @@ def test_agent_run_injects_conversation_history_for_same_session(tmp_path):
     assert any("Lo-fi beats" in m["content"] for m in conv_hist["messages"])
     assert any("Playing Lo-fi beats in Tab 1" in f for f in conv_hist["session_facts"])
     memory.close()
+
+
+def test_agent_learns_site_playbook_on_done_and_reuses_on_next_task(tmp_path):
+    db_path = tmp_path / "playbook_agent.db"
+    memory = MemoryStore(db_path)
+    settings = Settings(gemini_api_key="k", reasoning_mode=True, db_path=db_path)
+
+    # Task 1 finishes on docs.example.com and learns a playbook tip automatically
+    brain1 = _FakeBrain(
+        [
+            AgentDecision(
+                reason="Used keyboard shortcut to open export menu",
+                progress_update="Done",
+                actions=[ActionCall(tool="done", summary="Exported document via File > Download > PDF.")],
+            )
+        ]
+    )
+    agent1 = BrowserAgent(
+        settings=settings,
+        browser=_FakeBrowser("https://docs.example.com/edit/123"),
+        distiller=_FakeDistiller([_snap("https://docs.example.com/edit/123", "d1")]),
+        brain=brain1,
+        safety=SafetyGuard(),
+        memory=memory,
+        ui=_FakeUI(),
+    )
+    assert agent1.run("Export doc as PDF")["status"] == "done"
+    pb = memory.get_site_playbook("docs.example.com")
+    assert len(pb) == 1
+    assert "File > Download > PDF" in pb[0]["tip"]
+
+    # Task 2 on the same domain automatically receives the learned site_playbook in reasoning_context
+    brain2 = _FakeBrain(
+        [
+            AgentDecision(
+                reason="Reusing playbook",
+                progress_update="Done",
+                actions=[ActionCall(tool="done", summary="Done again.")],
+            )
+        ]
+    )
+    agent2 = BrowserAgent(
+        settings=settings,
+        browser=_FakeBrowser("https://docs.example.com/edit/456"),
+        distiller=_FakeDistiller([_snap("https://docs.example.com/edit/456", "d2")]),
+        brain=brain2,
+        safety=SafetyGuard(),
+        memory=memory,
+        ui=_FakeUI(),
+    )
+    assert agent2.run("Export another doc")["status"] == "done"
+    r_ctx = brain2.calls[0]["reasoning_context"]
+    assert r_ctx is not None
+    assert any("File > Download > PDF" in item["tip"] for item in r_ctx["site_playbook"])
+    memory.close()

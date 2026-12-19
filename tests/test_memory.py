@@ -325,3 +325,69 @@ def test_conversation_history_crud_context_and_cascade_delete(tmp_path):
         assert store.delete_conversation(cid1) is True
         assert store.get_conversation_messages(cid1) == []
         assert [c["id"] for c in store.list_conversations()] == [cid2]
+
+
+def test_site_playbooks_learn_reinforce_and_fts5_relevance_over_recency(tmp_path):
+    with MemoryStore(tmp_path / "playbook_fts.db") as store:
+        # 1. Site playbook upsert, reinforcement, and learn_playbook_from_task
+        t_fb = store.create_task(
+            "Find friend on Messenger",
+            "edge",
+            "balanced",
+            "https://www.facebook.com/messages/",
+        )
+        store.add_task_note(t_fb, "rule", "Use Search Messenger instead of scrolling virtualized list.")
+        store.add_task_note(t_fb, "rule", "Original goal: Find friend on Messenger")  # ignored
+        saved = store.learn_playbook_from_task(
+            t_fb,
+            "https://www.facebook.com/messages/t/123",
+            "Found friend quickly via Search Messenger.",
+            succeeded=True,
+        )
+        assert saved == 2
+
+        # Reinforce same tip -> hit_count & success_count increment instead of duplicating
+        store.upsert_site_playbook_tip(
+            "facebook.com",
+            "Use Search Messenger instead of scrolling virtualized list.",
+            source_task_id=t_fb,
+            success=True,
+        )
+        pb = store.get_site_playbook("https://www.facebook.com/messages/")
+        assert len(pb) == 2
+        assert pb[0]["tip"] == "Use Search Messenger instead of scrolling virtualized list."
+        assert pb[0]["hit_count"] == 2
+        assert pb[0]["success_count"] == 2
+        assert store.get_site_playbook("https://unrelated.example.org") == []
+
+        # 2. FTS5 relevance over recency: seed an OLD task, then 30 newer unrelated tasks
+        old_tid = store.create_task(
+            "Downloading quarterly tax invoices from billing portal",
+            "edge",
+            "balanced",
+            "https://billing.example.com/statements",
+        )
+        store.update_task(
+            old_tid,
+            status="done",
+            progress_summary="Exported PDF statements from Billing > Quarterly Tax tab.",
+        )
+        store.add_task_note(old_tid, "fact", "Quarterly tax invoices live under Accounting > PDFs.")
+
+        for i in range(30):
+            nt = store.create_task(f"Browse news article #{i}", "edge", "balanced", "https://news.example.com")
+            store.update_task(nt, status="done", progress_summary=f"Read article {i}.")
+
+        # Query with stemmed words ("download invoice") finds the OLD task via FTS5 BM25
+        cur_tid = store.create_task("Download invoice for Q4", "edge", "balanced", "https://portal.other.com")
+        r_ctx = store.get_reasoning_context(
+            task_id=cur_tid,
+            goal="Download invoice for Q4",
+            current_url="https://portal.other.com",
+            limit=4,
+        )
+        assert any(l["task_id"] == old_tid for l in r_ctx["past_lessons"])
+        assert any("Quarterly tax invoices" in m["content"] for m in r_ctx["relevant_memories"])
+
+        search_res = store.search_memory(query="download invoice", limit=5)
+        assert any(t["id"] == old_tid for t in search_res["tasks"])

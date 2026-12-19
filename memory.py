@@ -149,6 +149,18 @@ class MemoryStore:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS site_playbooks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    domain TEXT NOT NULL,
+                    tip TEXT NOT NULL,
+                    source_task_id INTEGER,
+                    hit_count INTEGER NOT NULL DEFAULT 1,
+                    success_count INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(domain, tip)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_action_history_task_id
                     ON action_history(task_id);
 
@@ -166,9 +178,305 @@ class MemoryStore:
 
                 CREATE INDEX IF NOT EXISTS idx_conversation_messages_cid
                     ON conversation_messages(conversation_id, id);
+
+                CREATE INDEX IF NOT EXISTS idx_site_playbooks_domain
+                    ON site_playbooks(domain, success_count DESC, updated_at DESC);
                 """
             )
+        self._fts_enabled = False
+        self._init_fts()
         self._migrate_tasks_table()
+
+    # ------------------------------------------------------------------
+    # SQLite FTS5 Full-Text Relevance Index
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_domain(url_or_domain: str) -> str:
+        raw = (url_or_domain or "").strip().lower()
+        if not raw:
+            return ""
+        if "://" in raw:
+            parsed = urlparse(raw)
+            if parsed.scheme.lower() not in {"http", "https"}:
+                return ""
+            host = (parsed.netloc or "").split(":")[0].lower()
+        else:
+            host = raw.split("/")[0].split(":")[0].lower()
+        if host.startswith("www."):
+            host = host[4:]
+        return host if "." in host or host == "localhost" else ""
+
+    @staticmethod
+    def _build_fts_query(raw_query: str, *, operator: str = "OR") -> str:
+        if operator.upper() == "AND":
+            tokens = re.findall(r"[a-zA-Z0-9]+", (raw_query or "").lower())
+        else:
+            tokens = re.findall(r"[a-zA-Z0-9]{2,}", (raw_query or "").lower())
+        if not tokens:
+            return ""
+        # Keep stopwords for short explicit queries (<= 2 words) or AND searches
+        if operator.upper() != "AND" and len(tokens) > 2:
+            filtered = [t for t in tokens if t not in _REASONING_STOPWORDS]
+            if filtered:
+                tokens = filtered
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for t in tokens:
+            if t not in seen:
+                seen.add(t)
+                deduped.append(f'"{t}"')
+            if len(deduped) >= 12:
+                break
+        joiner = " AND " if operator.upper() == "AND" else " OR "
+        return joiner.join(deduped)
+
+    def _init_fts(self) -> None:
+        """Create the FTS5 virtual index if supported by this SQLite build and backfill once."""
+        try:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+                        source_type,
+                        source_id UNINDEXED,
+                        task_id UNINDEXED,
+                        domain,
+                        content,
+                        tokenize='porter unicode61'
+                    )
+                    """
+                )
+            self._fts_enabled = True
+            self._backfill_fts_if_empty()
+        except sqlite3.OperationalError:
+            self._fts_enabled = False
+
+    def _backfill_fts_if_empty(self) -> None:
+        if not self._fts_enabled:
+            return
+        cnt_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM memory_fts").fetchone()
+        if cnt_row is not None and int(cnt_row["cnt"]) > 0:
+            return
+        # Populate existing tasks, notes, conversation messages, and scraped items
+        for row in self._conn.execute(
+            "SELECT id, goal, progress_summary, stop_reason, current_url FROM tasks ORDER BY id DESC LIMIT 200"
+        ).fetchall():
+            text = " ".join(
+                p for p in (row["goal"], row["progress_summary"], row["stop_reason"]) if p
+            ).strip()
+            if text:
+                self._index_fts("task", str(row["id"]), int(row["id"]), self._extract_domain(row["current_url"]), text)
+        for row in self._conn.execute(
+            "SELECT id, task_id, content FROM task_notes ORDER BY id DESC LIMIT 500"
+        ).fetchall():
+            if row["content"]:
+                self._index_fts("note", str(row["id"]), int(row["task_id"]), "", str(row["content"]))
+        for row in self._conn.execute(
+            "SELECT id, task_id, content FROM conversation_messages WHERE role IN ('user','assistant') ORDER BY id DESC LIMIT 500"
+        ).fetchall():
+            if row["content"]:
+                tid = int(row["task_id"]) if row["task_id"] is not None else None
+                self._index_fts("message", str(row["id"]), tid, "", str(row["content"]))
+        for row in self._conn.execute(
+            "SELECT id, task_id, source_url, data_json FROM scraped_items ORDER BY id DESC LIMIT 300"
+        ).fetchall():
+            if row["data_json"]:
+                self._index_fts(
+                    "scraped",
+                    str(row["id"]),
+                    int(row["task_id"]),
+                    self._extract_domain(row["source_url"]),
+                    str(row["data_json"]),
+                )
+
+    def _index_fts(
+        self,
+        source_type: str,
+        source_id: str,
+        task_id: Optional[int],
+        domain: str,
+        content: str,
+    ) -> None:
+        if not self._fts_enabled:
+            return
+        cleaned = (content or "").strip()
+        if not cleaned:
+            return
+        try:
+            with self._conn:
+                self._conn.execute(
+                    "DELETE FROM memory_fts WHERE source_type = ? AND source_id = ?",
+                    (source_type, str(source_id)),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO memory_fts (source_type, source_id, task_id, domain, content)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (source_type, str(source_id), task_id, domain, cleaned[:2000]),
+                )
+        except sqlite3.OperationalError:
+            pass
+
+    def search_memory_fts(
+        self,
+        query: str,
+        *,
+        source_types: Optional[tuple[str, ...]] = None,
+        limit: int = 8,
+        operator: str = "OR",
+    ) -> list[dict[str, Any]]:
+        """Rank stored memories by BM25 relevance using SQLite FTS5."""
+        if not self._fts_enabled:
+            return []
+        fts_query = self._build_fts_query(query, operator=operator)
+        if not fts_query:
+            return []
+        params: list[Any] = [fts_query]
+        type_clause = ""
+        if source_types:
+            placeholders = ",".join("?" for _ in source_types)
+            type_clause = f"AND source_type IN ({placeholders})"
+            params.extend(source_types)
+        params.append(max(1, min(int(limit), 100)))
+        try:
+            rows = self._conn.execute(
+                f"""
+                SELECT source_type, source_id, task_id, domain, content, bm25(memory_fts) AS rank
+                FROM memory_fts
+                WHERE memory_fts MATCH ? {type_clause}
+                ORDER BY rank ASC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+            return [
+                {
+                    "source_type": str(r["source_type"]),
+                    "source_id": str(r["source_id"]),
+                    "task_id": int(r["task_id"]) if r["task_id"] is not None else None,
+                    "domain": str(r["domain"] or ""),
+                    "content": str(r["content"] or ""),
+                    "score": float(r["rank"]) if r["rank"] is not None else 0.0,
+                }
+                for r in rows
+            ]
+        except sqlite3.OperationalError:
+            return []
+
+    # ------------------------------------------------------------------
+    # Site-Specific Playbooks (Learned From Past Tasks)
+    # ------------------------------------------------------------------
+
+    def upsert_site_playbook_tip(
+        self,
+        domain: str,
+        tip: str,
+        *,
+        source_task_id: Optional[int] = None,
+        success: bool = True,
+    ) -> int:
+        """Save or reinforce a concise reusable tip for a specific website domain."""
+        norm_domain = self._extract_domain(domain)
+        cleaned_tip = " ".join((tip or "").split()).strip()[:220]
+        if not norm_domain or len(cleaned_tip) < 8:
+            return 0
+        now = _utc_now_iso()
+        inc_success = 1 if success else 0
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO site_playbooks (
+                    domain, tip, source_task_id, hit_count, success_count, created_at, updated_at
+                )
+                VALUES (?, ?, ?, 1, ?, ?, ?)
+                ON CONFLICT(domain, tip) DO UPDATE SET
+                    hit_count = site_playbooks.hit_count + 1,
+                    success_count = site_playbooks.success_count + ?,
+                    source_task_id = COALESCE(excluded.source_task_id, site_playbooks.source_task_id),
+                    updated_at = excluded.updated_at
+                """,
+                (norm_domain, cleaned_tip, source_task_id, inc_success, now, now, inc_success),
+            )
+            row = self._conn.execute(
+                "SELECT id FROM site_playbooks WHERE domain = ? AND tip = ? LIMIT 1",
+                (norm_domain, cleaned_tip),
+            ).fetchone()
+            return int(row["id"]) if row is not None else 0
+
+    def get_site_playbook(self, url_or_domain: str, limit: int = 5) -> list[dict[str, Any]]:
+        """Return top learned playbook tips for the given URL or domain."""
+        norm_domain = self._extract_domain(url_or_domain)
+        if not norm_domain:
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT id, domain, tip, source_task_id, hit_count, success_count, updated_at
+            FROM site_playbooks
+            WHERE domain = ?
+            ORDER BY success_count DESC, hit_count DESC, updated_at DESC
+            LIMIT ?
+            """,
+            (norm_domain, max(1, min(int(limit), 20))),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_site_playbooks(self, domain: str = "", limit: int = 30) -> list[dict[str, Any]]:
+        """List saved site playbooks (optionally filtered by domain)."""
+        norm_domain = self._extract_domain(domain) if domain.strip() else ""
+        if norm_domain:
+            return self.get_site_playbook(norm_domain, limit=limit)
+        rows = self._conn.execute(
+            """
+            SELECT id, domain, tip, source_task_id, hit_count, success_count, updated_at
+            FROM site_playbooks
+            ORDER BY success_count DESC, updated_at DESC
+            LIMIT ?
+            """,
+            (max(1, min(int(limit), 100)),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def learn_playbook_from_task(
+        self,
+        task_id: int,
+        url: str,
+        summary: str,
+        *,
+        succeeded: bool = True,
+    ) -> int:
+        """Extract concise reusable tips from a finished task and reinforce the domain's playbook."""
+        norm_domain = self._extract_domain(url)
+        if not norm_domain:
+            return 0
+        saved_count = 0
+        cleaned_summary = " ".join((summary or "").split()).strip()
+        if cleaned_summary and len(cleaned_summary) >= 12:
+            if self.upsert_site_playbook_tip(
+                norm_domain,
+                cleaned_summary[:220],
+                source_task_id=task_id,
+                success=succeeded,
+            ):
+                saved_count += 1
+
+        notes = self.get_task_notes(task_id, limit=12)
+        for note in notes:
+            cat = str(note.get("category") or "").lower()
+            content = str(note.get("content") or "").strip()
+            if cat not in {"rule", "warning", "fact"}:
+                continue
+            if content.startswith(("Original goal:", "Completed step ", "Outcome:")):
+                continue
+            if self.upsert_site_playbook_tip(
+                norm_domain,
+                content[:220],
+                source_task_id=task_id,
+                success=succeeded,
+            ):
+                saved_count += 1
+        return saved_count
 
     def _migrate_tasks_table(self) -> None:
         """Safely migrate legacy tasks tables to include stop_reason, conversation_id, and 'abandoned' status."""
@@ -249,7 +557,9 @@ class MemoryStore:
                 """,
                 (goal, browser, trust_mode, current_url, conversation_id, now, now),
             )
-            return int(cur.lastrowid)
+            tid = int(cur.lastrowid)
+        self._index_fts("task", str(tid), tid, self._extract_domain(current_url), goal)
+        return tid
 
     def get_task(self, task_id: int) -> Optional[dict[str, Any]]:
         row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -346,6 +656,22 @@ class MemoryStore:
                 f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?",
                 values,
             )
+        if progress_summary is not None or stop_reason is not None or current_url is not None:
+            row = self._conn.execute(
+                "SELECT goal, progress_summary, stop_reason, current_url FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is not None:
+                text = " ".join(
+                    p for p in (row["goal"], row["progress_summary"], row["stop_reason"]) if p
+                ).strip()
+                self._index_fts(
+                    "task",
+                    str(task_id),
+                    task_id,
+                    self._extract_domain(row["current_url"]),
+                    text,
+                )
 
     def record_action(
         self,
@@ -477,7 +803,10 @@ class MemoryStore:
                 """,
                 (task_id, cat, cleaned),
             ).fetchone()
-            return int(row["id"]) if row is not None else 0
+            note_id = int(row["id"]) if row is not None else 0
+        if note_id:
+            self._index_fts("note", str(note_id), task_id, "", cleaned)
+        return note_id
 
     def get_task_notes(self, task_id: int, limit: int = 12) -> list[dict[str, Any]]:
         """Return persistent working-memory notes for a task in chronological order."""
@@ -504,6 +833,7 @@ class MemoryStore:
         """Atomically persist deduplicated scraped records and return (inserted, total)."""
         now = _utc_now_iso()
         inserted = 0
+        new_fts_entries: list[tuple[int, str]] = []
         with self._conn:
             for item in items:
                 canonical = json.dumps(item, ensure_ascii=False, sort_keys=True)
@@ -517,11 +847,15 @@ class MemoryStore:
                 )
                 if cur.rowcount > 0:
                     inserted += 1
+                    new_fts_entries.append((int(cur.lastrowid), canonical))
             total_row = self._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM scraped_items WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
             total = int(total_row["cnt"]) if total_row is not None else 0
+        domain = self._extract_domain(source_url)
+        for row_id, fts_text in new_fts_entries:
+            self._index_fts("scraped", str(row_id), task_id, domain, fts_text)
         return inserted, total
 
     def get_scraped_items(self, task_id: int) -> list[dict[str, Any]]:
@@ -620,36 +954,78 @@ class MemoryStore:
         like = f"%{q}%"
 
         if q:
-            task_rows = self._conn.execute(
-                """
-                SELECT id, goal, status, step_count, progress_summary, updated_at
-                FROM tasks
-                WHERE goal LIKE ? OR progress_summary LIKE ?
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (like, like, bounded),
-            ).fetchall()
-            note_rows = self._conn.execute(
-                """
-                SELECT task_id, category, content, created_at
-                FROM task_notes
-                WHERE content LIKE ?
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (like, bounded),
-            ).fetchall()
-            scraped_rows = self._conn.execute(
-                """
-                SELECT task_id, source_url, data_json
-                FROM scraped_items
-                WHERE data_json LIKE ? OR source_url LIKE ?
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (like, like, bounded),
-            ).fetchall()
+            # Prefer BM25 relevance ranking via SQLite FTS5 (AND for precise explicit search), falling back to LIKE
+            fts_task_hits = self.search_memory_fts(q, source_types=("task",), limit=bounded, operator="AND")
+            if fts_task_hits:
+                ordered_ids = [int(h["source_id"]) for h in fts_task_hits if h["source_id"].isdigit()]
+                task_map: dict[int, sqlite3.Row] = {}
+                if ordered_ids:
+                    ph = ",".join("?" for _ in ordered_ids)
+                    for r in self._conn.execute(
+                        f"SELECT id, goal, status, step_count, progress_summary, updated_at FROM tasks WHERE id IN ({ph})",
+                        tuple(ordered_ids),
+                    ).fetchall():
+                        task_map[int(r["id"])] = r
+                task_rows = [task_map[i] for i in ordered_ids if i in task_map]
+            else:
+                task_rows = self._conn.execute(
+                    """
+                    SELECT id, goal, status, step_count, progress_summary, updated_at
+                    FROM tasks
+                    WHERE goal LIKE ? OR progress_summary LIKE ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (like, like, bounded),
+                ).fetchall()
+
+            fts_note_hits = self.search_memory_fts(q, source_types=("note",), limit=bounded, operator="AND")
+            if fts_note_hits:
+                note_ids = [int(h["source_id"]) for h in fts_note_hits if h["source_id"].isdigit()]
+                note_map: dict[int, sqlite3.Row] = {}
+                if note_ids:
+                    ph = ",".join("?" for _ in note_ids)
+                    for r in self._conn.execute(
+                        f"SELECT id, task_id, category, content, created_at FROM task_notes WHERE id IN ({ph})",
+                        tuple(note_ids),
+                    ).fetchall():
+                        note_map[int(r["id"])] = r
+                note_rows = [note_map[i] for i in note_ids if i in note_map]
+            else:
+                note_rows = self._conn.execute(
+                    """
+                    SELECT task_id, category, content, created_at
+                    FROM task_notes
+                    WHERE content LIKE ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (like, bounded),
+                ).fetchall()
+
+            fts_scraped_hits = self.search_memory_fts(q, source_types=("scraped",), limit=bounded, operator="AND")
+            if fts_scraped_hits:
+                sc_ids = [int(h["source_id"]) for h in fts_scraped_hits if h["source_id"].isdigit()]
+                sc_map: dict[int, sqlite3.Row] = {}
+                if sc_ids:
+                    ph = ",".join("?" for _ in sc_ids)
+                    for r in self._conn.execute(
+                        f"SELECT id, task_id, source_url, data_json FROM scraped_items WHERE id IN ({ph})",
+                        tuple(sc_ids),
+                    ).fetchall():
+                        sc_map[int(r["id"])] = r
+                scraped_rows = [sc_map[i] for i in sc_ids if i in sc_map]
+            else:
+                scraped_rows = self._conn.execute(
+                    """
+                    SELECT task_id, source_url, data_json
+                    FROM scraped_items
+                    WHERE data_json LIKE ? OR source_url LIKE ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (like, like, bounded),
+                ).fetchall()
             scraped_items: list[dict[str, Any]] = []
             found_task_id: Optional[int] = task_id
             for r in scraped_rows:
@@ -970,40 +1346,82 @@ class MemoryStore:
         for k, v in list(raw_scratchpad.items())[:6]:
             scratchpad[k] = v.strip()[:200]
 
-        # 3. Relevant past task summaries & lessons (domain or keyword match)
-        domain = ""
-        if current_url:
-            parsed = urlparse(current_url)
-            if parsed.scheme in {"http", "https"} and parsed.netloc:
-                domain = parsed.netloc.lower()
-                if domain.startswith("www."):
-                    domain = domain[4:]
+        # 3. Site-Specific Playbook for the active domain
+        domain = self._extract_domain(current_url)
+        site_playbook = self.get_site_playbook(domain, limit=5) if domain else []
 
+        # 4. Relevant past task summaries & lessons (BM25 FTS5 relevance over recency + domain boost)
         keywords = {
             tok
             for tok in re.findall(r"[a-z0-9]{4,}", (goal or "").lower())
             if tok not in _REASONING_STOPWORDS
         }
 
-        past_rows = self._conn.execute(
-            """
-            SELECT id, goal, status, current_url, progress_summary, stop_reason
-            FROM tasks
-            WHERE id != ?
-              AND status IN ('done', 'failed', 'paused')
-              AND (TRIM(COALESCE(progress_summary, '')) != '' OR TRIM(COALESCE(stop_reason, '')) != '')
-            ORDER BY id DESC
-            LIMIT 25
-            """,
-            (task_id,),
-        ).fetchall()
+        fts_hits = self.search_memory_fts(
+            goal,
+            source_types=("task", "note", "message"),
+            limit=max(limit * 3, 10),
+        )
+        fts_task_boost: dict[int, float] = {}
+        relevant_memories: list[dict[str, Any]] = []
+        for idx_rank, hit in enumerate(fts_hits):
+            htid = hit.get("task_id")
+            if htid is not None and htid != task_id:
+                boost = max(1.0, 8.0 - idx_rank * 0.75)
+                fts_task_boost[htid] = max(fts_task_boost.get(htid, 0.0), boost)
+            if (
+                hit["source_type"] in {"note", "message"}
+                and htid != task_id
+                and len(relevant_memories) < 3
+                and not hit["content"].startswith(("Original goal:", "Completed step "))
+            ):
+                relevant_memories.append(
+                    {
+                        "source_type": hit["source_type"],
+                        "task_id": htid,
+                        "content": hit["content"][:180],
+                    }
+                )
 
-        scored_lessons: list[tuple[int, int, dict[str, Any]]] = []
+        candidate_ids = list(fts_task_boost.keys())
+        if candidate_ids:
+            ph = ",".join("?" for _ in candidate_ids)
+            past_rows = self._conn.execute(
+                f"""
+                SELECT id, goal, status, current_url, progress_summary, stop_reason
+                FROM tasks
+                WHERE id != ?
+                  AND status IN ('done', 'failed', 'paused')
+                  AND (TRIM(COALESCE(progress_summary, '')) != '' OR TRIM(COALESCE(stop_reason, '')) != '')
+                  AND (id IN ({ph}) OR id IN (
+                      SELECT id FROM tasks
+                      WHERE id != ? AND status IN ('done', 'failed', 'paused')
+                      ORDER BY id DESC LIMIT 25
+                  ))
+                """,
+                (task_id, *candidate_ids, task_id),
+            ).fetchall()
+        else:
+            past_rows = self._conn.execute(
+                """
+                SELECT id, goal, status, current_url, progress_summary, stop_reason
+                FROM tasks
+                WHERE id != ?
+                  AND status IN ('done', 'failed', 'paused')
+                  AND (TRIM(COALESCE(progress_summary, '')) != '' OR TRIM(COALESCE(stop_reason, '')) != '')
+                ORDER BY id DESC
+                LIMIT 25
+                """,
+                (task_id,),
+            ).fetchall()
+
+        scored_lessons: list[tuple[float, int, dict[str, Any]]] = []
         for row in past_rows:
-            score = 0
+            past_tid = int(row["id"])
+            score = float(fts_task_boost.get(past_tid, 0.0))
             row_url = str(row["current_url"] or "").lower()
             if domain and domain in row_url:
-                score += 4
+                score += 4.0
             haystack = " ".join(
                 [
                     str(row["goal"] or ""),
@@ -1013,11 +1431,10 @@ class MemoryStore:
             ).lower()
             if keywords:
                 overlap = sum(1 for kw in keywords if kw in haystack)
-                score += overlap * 2
+                score += overlap * 2.0
             if score <= 0:
                 continue
 
-            past_tid = int(row["id"])
             note_rows = self._conn.execute(
                 """
                 SELECT category, content
@@ -1049,9 +1466,11 @@ class MemoryStore:
         past_lessons = [item[2] for item in scored_lessons[: min(limit, 3)]]
 
         return {
+            "site_playbook": site_playbook,
             "recent_reasoning": recent_reasoning,
             "scratchpad": scratchpad,
             "past_lessons": past_lessons,
+            "relevant_memories": relevant_memories,
         }
 
     # ------------------------------------------------------------------
@@ -1193,7 +1612,10 @@ class MemoryStore:
                     "UPDATE conversations SET updated_at = ? WHERE id = ?",
                     (now, cid),
                 )
-            return int(cur.lastrowid)
+            msg_id = int(cur.lastrowid)
+        if cleaned_role in {"user", "assistant"}:
+            self._index_fts("message", str(msg_id), task_id, "", cleaned_content)
+        return msg_id
 
     def list_conversations(
         self,
