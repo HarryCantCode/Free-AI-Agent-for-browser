@@ -417,6 +417,27 @@
             </details>
           </section>
 
+          <!-- Google Workspace (Gmail, Docs, Drive) -->
+          <section class="panel-card" aria-labelledby="heading-google-ws">
+            <div class="card-head">
+              <h2 id="heading-google-ws" class="section-heading">Google Workspace</h2>
+              <span id="google-ws-badge" class="badge badge--neutral">Checking</span>
+            </div>
+            <p id="google-ws-desc" class="helper-text">Gmail, Docs &amp; Drive API tools (auto-opens new Docs).</p>
+            <div class="field" id="google-account-field" hidden>
+              <label for="google-account-select" class="field-label">Active Account</label>
+              <select id="google-account-select" class="control-input"></select>
+            </div>
+            <div class="entity-actions">
+              <button type="button" id="btn-google-connect" class="btn btn--primary btn--xs">
+                Connect Google
+              </button>
+              <button type="button" id="btn-google-disconnect" class="btn btn--ghost btn--xs" hidden>
+                Disconnect
+              </button>
+            </div>
+          </section>
+
           <!-- Chat History (1 Chat Session = 1 Continuous Brain) -->
           <section class="panel-card" aria-labelledby="heading-chat-history">
             <div class="card-head">

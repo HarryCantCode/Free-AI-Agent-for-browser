@@ -96,6 +96,7 @@ class BrowserAgent:
         memory: MemoryStore,
         ui: AgentUI,
         scraper: Any = None,
+        google_workspace: Any = None,
     ) -> None:
         self.settings = settings
         self.browser = browser
@@ -105,6 +106,7 @@ class BrowserAgent:
         self.memory = memory
         self.ui = ui
         self.scraper = scraper if scraper is not None else DataScraper()
+        self.google_workspace = google_workspace
 
     def _check_esc_cancel(self) -> bool:
         """Return True if ESC was pressed and the user confirmed [y] to cancel."""
@@ -1030,6 +1032,137 @@ class BrowserAgent:
                                 task_id, step_count, current_url, action_dict, decision.reason, "error", err_msg
                             )
                             pending_feedback = err_msg
+                        skip_stuck_increment = True
+                        break
+
+                    if tool in {
+                        "gmail_search",
+                        "gmail_read",
+                        "gmail_draft",
+                        "gmail_send",
+                        "docs_create",
+                        "docs_read",
+                        "docs_append",
+                        "drive_search",
+                        "drive_share_link",
+                        "drive_export",
+                    }:
+                        sec_gw = self.safety.evaluate(action_dict, None, current_url, self.settings.trust_mode)
+                        if sec_gw.decision == "block":
+                            self.ui.warn(f"Safety blocked {tool}: {sec_gw.reason}")
+                            self.memory.record_action(
+                                task_id, step_count, current_url, action_dict, decision.reason, "rejected", sec_gw.reason
+                            )
+                            pending_feedback = f"Blocked by safety policy: {sec_gw.reason}"
+                            skip_stuck_increment = True
+                            break
+                        if sec_gw.decision == "confirm":
+                            gw_choice, gw_detail = self.ui.confirm(sec_gw.prompt_text or sec_gw.reason)
+                            if gw_choice == "cancel":
+                                return self._cancel_task(
+                                    task_id, current_url, step_count, progress_summary, time.monotonic() - start_time
+                                )
+                            if gw_choice == "reject":
+                                self.memory.record_action(
+                                    task_id, step_count, current_url, action_dict, decision.reason, "rejected", "User rejected action"
+                                )
+                                pending_feedback = f"User rejected {tool}. Consider drafting instead or asking how to proceed."
+                                skip_stuck_increment = True
+                                break
+                            if gw_choice == "override":
+                                pending_feedback = f"User override instruction: {gw_detail}"
+                                skip_stuck_increment = True
+                                break
+
+                        if self.google_workspace is None:
+                            err_gw = (
+                                "Google Workspace is not connected yet. Ask the user to click 'Connect Google' "
+                                "in the Web UI or run '/google connect' in the CLI (see docs/google-workspace-setup.md)."
+                            )
+                            self.ui.warn(err_gw)
+                            self.memory.record_action(
+                                task_id, step_count, current_url, action_dict, decision.reason, "error", err_gw
+                            )
+                            pending_feedback = err_gw
+                            skip_stuck_increment = True
+                            break
+
+                        try:
+                            if tool == "docs_create":
+                                res_gw: Any = self.google_workspace.docs_create(
+                                    action_call.doc_title or action_call.value or "Untitled Document",
+                                    action_call.doc_content or action_call.text or "",
+                                )
+                                doc_url = str(res_gw.get("url") or "")
+                                if doc_url and hasattr(self.browser, "open_new_tab"):
+                                    try:
+                                        self.browser.open_new_tab(doc_url)
+                                        current_url = doc_url
+                                        self.ui.info(f"Opened new Google Doc in Edge tab: {doc_url}")
+                                    except Exception as tab_exc:
+                                        self.ui.warn(f"Created Doc but could not auto-open tab: {tab_exc}")
+                            elif tool == "docs_read":
+                                res_gw = self.google_workspace.docs_read(action_call.document_id or "")
+                            elif tool == "docs_append":
+                                res_gw = self.google_workspace.docs_append(
+                                    action_call.document_id or "",
+                                    action_call.doc_content or action_call.text or "",
+                                )
+                            elif tool == "drive_search":
+                                res_gw = self.google_workspace.drive_search(
+                                    action_call.query or "",
+                                    max_results=int(action_call.max_items or 10),
+                                )
+                            elif tool == "drive_share_link":
+                                res_gw = self.google_workspace.drive_share_link(
+                                    action_call.file_id or "",
+                                    role=action_call.share_role or "reader",
+                                    anyone_with_link=True,
+                                )
+                            elif tool == "drive_export":
+                                out_p = self.google_workspace.drive_export(
+                                    action_call.file_id or "",
+                                    export_format=action_call.export_format or "pdf",
+                                    filename=action_call.filename or "",
+                                )
+                                res_gw = {"path": str(out_p)}
+                            elif tool == "gmail_search":
+                                res_gw = self.google_workspace.gmail_search(
+                                    action_call.query or "",
+                                    max_results=int(action_call.max_items or 8),
+                                )
+                            elif tool == "gmail_read":
+                                res_gw = self.google_workspace.gmail_read(action_call.message_id or "")
+                            elif tool == "gmail_draft":
+                                res_gw = self.google_workspace.gmail_draft(
+                                    to=action_call.to or "",
+                                    subject=action_call.subject or "",
+                                    body=action_call.body or action_call.text or "",
+                                    attachment_path=action_call.attachment_path,
+                                )
+                            else:  # gmail_send
+                                res_gw = self.google_workspace.gmail_send(
+                                    to=action_call.to or "",
+                                    subject=action_call.subject or "",
+                                    body=action_call.body or action_call.text or "",
+                                    attachment_path=action_call.attachment_path,
+                                )
+                            gw_json = json.dumps(res_gw, ensure_ascii=False, default=str)[:4000]
+                            self.ui.info(f"[{tool}] OK")
+                            self.memory.record_action(
+                                task_id, step_count, current_url, action_dict, decision.reason, "ok"
+                            )
+                            self.memory.update_task(
+                                task_id, current_url=current_url, step_count=step_count, progress_summary=progress_summary
+                            )
+                            pending_feedback = f"Result of {tool}:\n{gw_json}"
+                        except Exception as exc:
+                            err_gw = f"{tool} failed: {exc}"
+                            self.ui.warn(err_gw)
+                            self.memory.record_action(
+                                task_id, step_count, current_url, action_dict, decision.reason, "error", err_gw
+                            )
+                            pending_feedback = err_gw
                         skip_stuck_increment = True
                         break
 

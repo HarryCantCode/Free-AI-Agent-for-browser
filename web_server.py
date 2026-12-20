@@ -48,6 +48,7 @@ from config import (
     upsert_env_var,
 )
 from distiller import PageDistiller
+from google_workspace import GoogleWorkspaceClient, GoogleWorkspaceError
 from memory import MemoryStore
 from safety import SafetyGuard
 from scraper import DataScraper, VALID_EXPORT_FORMATS, VALID_SCRAPE_MODES, export_records
@@ -187,6 +188,10 @@ class LLMAddRequest(BaseModel):
 
 class LLMUseRequest(BaseModel):
     name: str
+
+
+class GoogleAccountRequest(BaseModel):
+    name: str = ""
 
 
 class ChatResetRequest(BaseModel):
@@ -598,6 +603,7 @@ class WebAgentRuntime:
         browser: Optional[Any] = None,
         brain: Optional[Any] = None,
         distiller: Optional[Any] = None,
+        google_workspace: Optional[Any] = None,
         env_file: Optional[Path] = None,
         web_port: int = 8000,
     ) -> None:
@@ -621,6 +627,11 @@ class WebAgentRuntime:
                 ]
             )
         self.distiller: Any = distiller if distiller is not None else PageDistiller()
+        self.google_workspace: Any = (
+            google_workspace
+            if google_workspace is not None
+            else GoogleWorkspaceClient(exports_dir=self.settings.exports_dir)
+        )
         self.safety = SafetyGuard()
         self.ws_manager = ConnectionManager()
         self.ui = WebUI(self)
@@ -912,6 +923,7 @@ class WebAgentRuntime:
             "workflows": self.get_workflows_list(),
             "recent_tasks": self.get_recent_tasks(limit=15),
             "active_task": self.get_active_task_snapshot(),
+            "google": self.google_workspace.get_status(),
         }
 
     # --- Broadcast Helpers ---
@@ -1107,6 +1119,7 @@ class WebAgentRuntime:
                 safety=self.safety,
                 memory=self.memory,
                 ui=self.ui,
+                google_workspace=self.google_workspace,
             )
             res = agent.run(goal, resume_task_id=resume_task_id, conversation_id=conv_id)
             if isinstance(res, dict) and res.get("task_id") is not None:
@@ -1678,6 +1691,7 @@ def create_app(
     browser: Optional[Any] = None,
     brain: Optional[Any] = None,
     distiller: Optional[Any] = None,
+    google_workspace: Optional[Any] = None,
     session_token: Optional[str] = None,
     env_file: Optional[Path] = None,
     web_port: int = 8000,
@@ -1691,6 +1705,7 @@ def create_app(
         browser=browser,
         brain=brain,
         distiller=distiller,
+        google_workspace=google_workspace,
         env_file=env_file,
         web_port=web_port,
     )
@@ -1785,6 +1800,47 @@ def create_app(
     @app.post("/api/tabs/new", dependencies=[Depends(require_auth)])
     async def api_tabs_new(req: TabNewRequest):
         return runtime.open_new_tab(req.url)
+
+    # --- Google Workspace (Gmail, Docs, Drive) ---
+
+    @app.get("/api/google/status", dependencies=[Depends(require_auth)])
+    async def api_google_status():
+        return runtime.google_workspace.get_status()
+
+    @app.post("/api/google/connect", dependencies=[Depends(require_auth)])
+    async def api_google_connect(req: Optional[GoogleAccountRequest] = None):
+        acct_name = (req.name if req is not None else "").strip()
+        try:
+            st = await asyncio.to_thread(
+                runtime.google_workspace.connect_oauth,
+                account_name=acct_name,
+                open_browser=True,
+            )
+            runtime.ws_manager.broadcast_threadsafe("google_updated", st)
+            return st
+        except GoogleWorkspaceError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.post("/api/google/use", dependencies=[Depends(require_auth)])
+    async def api_google_use(req: GoogleAccountRequest):
+        if not req.name.strip():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Account name is required.")
+        try:
+            st = runtime.google_workspace.set_active_account(req.name.strip())
+            runtime.ws_manager.broadcast_threadsafe("google_updated", st)
+            return st
+        except GoogleWorkspaceError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    @app.post("/api/google/disconnect", dependencies=[Depends(require_auth)])
+    async def api_google_disconnect(req: Optional[GoogleAccountRequest] = None):
+        acct_name = (req.name if req is not None and req.name.strip() else None)
+        try:
+            st = runtime.google_workspace.disconnect(account_name=acct_name)
+            runtime.ws_manager.broadcast_threadsafe("google_updated", st)
+            return st
+        except GoogleWorkspaceError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     # --- Workflows ---
 

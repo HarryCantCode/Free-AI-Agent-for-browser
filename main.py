@@ -36,6 +36,7 @@ from config import (
     upsert_env_var,
 )
 from distiller import PageDistiller
+from google_workspace import GoogleWorkspaceClient, GoogleWorkspaceError
 from memory import MemoryStore
 from safety import SafetyGuard
 from scraper import DataScraper, VALID_EXPORT_FORMATS, VALID_SCRAPE_MODES, export_records
@@ -879,6 +880,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             if resolved_provs:
                 brain.set_providers(list(resolved_provs))
             safety = SafetyGuard()
+            google_workspace = GoogleWorkspaceClient(exports_dir=settings.exports_dir)
             agent = BrowserAgent(
                 settings=settings,
                 browser=browser,
@@ -887,6 +889,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 safety=safety,
                 memory=memory,
                 ui=ui,
+                google_workspace=google_workspace,
             )
 
             if resume_id is not None:
@@ -1111,6 +1114,60 @@ def main(argv: Optional[list[str]] = None) -> int:
                     continue
                 if lowered == "/reason" or lowered.startswith("/reason "):
                     _handle_reason_command(user_prompt, settings, ui)
+                    continue
+                if lowered == "/google" or lowered.startswith("/google "):
+                    parts = user_prompt.split(maxsplit=2)
+                    sub = parts[1].strip().lower() if len(parts) > 1 else "status"
+                    arg_name = parts[2].strip() if len(parts) > 2 else ""
+                    try:
+                        if sub == "status":
+                            st = google_workspace.get_status()
+                            active_acct = st.get("active_account") or ""
+                            label = (
+                                f"CONNECTED [{active_acct}] ({st['email'] or 'account ready'})"
+                                if st["connected"]
+                                else (
+                                    "NOT CONNECTED (run /google connect [name])"
+                                    if st["has_credentials_file"]
+                                    else "MISSING google_credentials.json (see docs/google-workspace-setup.md)"
+                                )
+                            )
+                            ui.show_connection(f"Google Workspace: {label}")
+                        elif sub == "list":
+                            accts = google_workspace.list_accounts()
+                            if not accts:
+                                ui.info("No saved Google accounts yet. Run /google connect [name].")
+                            else:
+                                for a in accts:
+                                    mark = " (active)" if a["active"] else ""
+                                    email_part = f" — {a['email']}" if a["email"] else ""
+                                    ui.info(f"  - {a['name']}{email_part}{mark}")
+                        elif sub == "connect":
+                            ui.info("Opening Google OAuth sign-in in your browser...")
+                            st = google_workspace.connect_oauth(account_name=arg_name, open_browser=True)
+                            ui.show_connection(
+                                f"Google Workspace connected [{st.get('active_account', '')}] ({st['email'] or 'Gmail/Docs/Drive ready'})"
+                            )
+                        elif sub == "use":
+                            if not arg_name:
+                                ui.warn("Usage: /google use <account_name>")
+                            else:
+                                st = google_workspace.set_active_account(arg_name)
+                                ui.show_connection(
+                                    f"Switched Google account to [{st.get('active_account', '')}] ({st['email'] or 'ready'})"
+                                )
+                        elif sub == "disconnect":
+                            st = google_workspace.disconnect(account_name=arg_name or None)
+                            if st["connected"]:
+                                ui.show_connection(
+                                    f"Removed Google account. Active is now [{st.get('active_account', '')}]."
+                                )
+                            else:
+                                ui.show_connection("Google Workspace disconnected (local token removed).")
+                        else:
+                            ui.warn("Usage: /google [status|list|connect [name]|use <name>|disconnect [name]]")
+                    except GoogleWorkspaceError as exc:
+                        ui.warn(str(exc))
                     continue
                 if lowered == "/llm" or lowered.startswith("/llm "):
                     _handle_llm_command(user_prompt, memory, brain, settings, ui)

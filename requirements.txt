@@ -1,5 +1,8 @@
 playwright>=1.49.0
 google-genai>=1.0.0
+google-api-python-client>=2.140.0
+google-auth-oauthlib>=1.2.1
+google-auth-httplib2>=0.2.0
 python-dotenv>=1.0.1
 pydantic>=2.9.0
 fastapi>=0.115.0

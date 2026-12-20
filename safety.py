@@ -217,6 +217,49 @@ class SafetyGuard:
                 ),
             )
 
+        if tool in {"gmail_search", "gmail_read", "docs_read", "drive_search"}:
+            return SafetyDecision(decision="allow", reason=f"Read-only Google Workspace tool {tool!r} allowed.")
+
+        if tool in {"gmail_draft", "docs_create", "docs_append", "drive_export"}:
+            if trust_mode == "readonly" and tool in {"docs_create", "docs_append"}:
+                return SafetyDecision(
+                    decision="block",
+                    reason=f"{tool!r} is blocked in 'readonly' trust mode.",
+                )
+            return SafetyDecision(decision="allow", reason=f"Google Workspace tool {tool!r} allowed.")
+
+        if tool == "gmail_send":
+            if trust_mode == "turbo":
+                return SafetyDecision(decision="allow", reason="gmail_send allowed automatically in 'turbo' mode.")
+            if trust_mode == "readonly":
+                return SafetyDecision(
+                    decision="block",
+                    reason="gmail_send is blocked in 'readonly' trust mode (use gmail_draft instead).",
+                )
+            to_addr = str(action.get("to") or "").strip()
+            subj = str(action.get("subject") or "").strip()
+            return SafetyDecision(
+                decision="confirm",
+                reason="Sending an email requires confirmation in strict/balanced mode.",
+                prompt_text=f"Send Gmail email to {to_addr!r} with subject {subj!r}?",
+            )
+
+        if tool == "drive_share_link":
+            if trust_mode == "turbo":
+                return SafetyDecision(decision="allow", reason="drive_share_link allowed automatically in 'turbo' mode.")
+            if trust_mode == "readonly":
+                return SafetyDecision(
+                    decision="block",
+                    reason="Changing Drive sharing permissions is blocked in 'readonly' trust mode.",
+                )
+            fid = str(action.get("file_id") or "").strip()
+            role = str(action.get("share_role") or "reader").strip()
+            return SafetyDecision(
+                decision="confirm",
+                reason="Sharing a Google Drive file externally requires confirmation.",
+                prompt_text=f"Share Google Drive file {fid!r} (anyone with link can {role})?",
+            )
+
         if tool == "type":
             input_type = str((element or {}).get("input_type", "")).lower()
             label = str((element or {}).get("label", "")).lower()

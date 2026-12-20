@@ -112,6 +112,13 @@
       stats: [],
     },
     workflows: [],
+    google: {
+      connected: false,
+      has_credentials_file: false,
+      email: "",
+      active_account: "",
+      accounts: [],
+    },
     conversations: [],
     conversationId: "",
     recentTasks: [],
@@ -182,6 +189,12 @@
     btnSaveWorkflow: document.getElementById("btn-save-workflow"),
     chatHistorySummary: document.getElementById("chat-history-summary"),
     chatHistoryContainer: document.getElementById("chat-history-container"),
+    googleWsBadge: document.getElementById("google-ws-badge"),
+    googleWsDesc: document.getElementById("google-ws-desc"),
+    googleAccountField: document.getElementById("google-account-field"),
+    googleAccountSelect: document.getElementById("google-account-select"),
+    btnGoogleConnect: document.getElementById("btn-google-connect"),
+    btnGoogleDisconnect: document.getElementById("btn-google-disconnect"),
     recentTasksSummary: document.getElementById("recent-tasks-summary"),
     recentTasksContainer: document.getElementById("recent-tasks-container"),
 
@@ -1147,6 +1160,65 @@
     el.chatHistoryContainer.replaceChildren(list);
   }
 
+  function renderGoogleWorkspace() {
+    if (!el.googleWsBadge || !el.googleWsDesc) return;
+    const g = state.google || {};
+    const accounts = Array.isArray(g.accounts) ? g.accounts : [];
+    const activeAcct = g.active_account || "";
+
+    if (el.googleAccountField && el.googleAccountSelect) {
+      if (accounts.length > 0) {
+        el.googleAccountField.hidden = false;
+        const frag = document.createDocumentFragment();
+        for (const acct of accounts) {
+          const opt = document.createElement("option");
+          opt.value = acct.name;
+          opt.textContent = acct.email ? `${acct.name} (${acct.email})` : acct.name;
+          opt.selected = acct.name === activeAcct || Boolean(acct.active);
+          frag.appendChild(opt);
+        }
+        el.googleAccountSelect.replaceChildren(frag);
+      } else {
+        el.googleAccountField.hidden = true;
+        el.googleAccountSelect.replaceChildren();
+      }
+    }
+
+    if (g.connected) {
+      el.googleWsBadge.className = "badge badge--ok";
+      el.googleWsBadge.textContent = "Connected";
+      el.googleWsDesc.textContent = g.email
+        ? `${g.email} · Gmail, Docs & Drive active.`
+        : "Gmail, Docs & Drive active (auto-opens new Docs).";
+      if (el.btnGoogleConnect) {
+        el.btnGoogleConnect.hidden = false;
+        el.btnGoogleConnect.textContent = "+ Add Account";
+      }
+      if (el.btnGoogleDisconnect) {
+        el.btnGoogleDisconnect.hidden = false;
+        el.btnGoogleDisconnect.textContent = accounts.length > 1 ? "Remove Active" : "Disconnect";
+      }
+    } else if (g.has_credentials_file) {
+      el.googleWsBadge.className = "badge badge--warn";
+      el.googleWsBadge.textContent = "Not Signed In";
+      el.googleWsDesc.textContent = "Credentials found. Click Connect Google to authorize.";
+      if (el.btnGoogleConnect) {
+        el.btnGoogleConnect.hidden = false;
+        el.btnGoogleConnect.textContent = "Connect Google";
+      }
+      if (el.btnGoogleDisconnect) el.btnGoogleDisconnect.hidden = true;
+    } else {
+      el.googleWsBadge.className = "badge badge--neutral";
+      el.googleWsBadge.textContent = "Setup Needed";
+      el.googleWsDesc.textContent = "Save google_credentials.json (see docs/google-workspace-setup.md).";
+      if (el.btnGoogleConnect) {
+        el.btnGoogleConnect.hidden = false;
+        el.btnGoogleConnect.textContent = "Connect Google";
+      }
+      if (el.btnGoogleDisconnect) el.btnGoogleDisconnect.hidden = true;
+    }
+  }
+
   function restoreConversationMessages(messages) {
     for (const child of Array.from(el.chatFeed.children)) {
       if (child !== el.chatEmptyState) {
@@ -1873,12 +1945,14 @@
     if (snap.active_tab_index !== undefined) state.activeTabIndex = snap.active_tab_index;
     if (snap.llms) state.llms = snap.llms;
     if (Array.isArray(snap.workflows)) state.workflows = snap.workflows;
+    if (snap.google) state.google = snap.google;
     if (Array.isArray(snap.recent_tasks)) state.recentTasks = snap.recent_tasks;
     if (snap.active_task) state.activeTask = { ...state.activeTask, ...snap.active_task };
 
     renderSettings();
     renderBrowserAndTabs();
     renderLlmsAndStats();
+    renderGoogleWorkspace();
     renderConversations();
     renderWorkflows();
     renderRecentTasks();
@@ -1927,6 +2001,10 @@
       case "workflows_updated":
         if (Array.isArray(data.workflows)) state.workflows = data.workflows;
         renderWorkflows();
+        break;
+      case "google_updated":
+        state.google = data;
+        renderGoogleWorkspace();
         break;
       case "conversations_updated":
         if (typeof data.conversation_id === "string") state.conversationId = data.conversation_id;
@@ -2908,6 +2986,67 @@
       submitAddLlm(false);
     });
     el.btnSaveUnverifiedLlm.addEventListener("click", () => submitAddLlm(true));
+
+    // Google Workspace Connect / Switch / Disconnect
+    if (el.googleAccountSelect) {
+      el.googleAccountSelect.addEventListener("change", async () => {
+        const chosen = el.googleAccountSelect.value;
+        if (!chosen) return;
+        try {
+          const st = await apiFetch("/api/google/use", {
+            method: "POST",
+            body: { name: chosen },
+          });
+          state.google = st;
+          renderGoogleWorkspace();
+          showToast(`Switched Google account to '${chosen}'.`, "ok");
+        } catch (err) {
+          renderGoogleWorkspace();
+          showToast(err.message || "Could not switch Google account.", "error");
+        }
+      });
+    }
+    if (el.btnGoogleConnect) {
+      el.btnGoogleConnect.addEventListener("click", async () => {
+        el.btnGoogleConnect.disabled = true;
+        try {
+          const st = await apiFetch("/api/google/connect", {
+            method: "POST",
+            body: { name: "" },
+            timeoutMs: 120000,
+          });
+          state.google = st;
+          renderGoogleWorkspace();
+          showToast(
+            st?.email ? `Connected Google account: ${st.email}` : "Google Workspace connected!",
+            "ok"
+          );
+        } catch (err) {
+          showToast(err.message || "Could not connect Google Workspace.", "error", 5000);
+        } finally {
+          el.btnGoogleConnect.disabled = false;
+        }
+      });
+    }
+    if (el.btnGoogleDisconnect) {
+      el.btnGoogleDisconnect.addEventListener("click", async () => {
+        const activeName = state.google?.active_account || "";
+        try {
+          const st = await apiFetch("/api/google/disconnect", {
+            method: "POST",
+            body: { name: activeName },
+          });
+          state.google = st;
+          renderGoogleWorkspace();
+          showToast(
+            activeName ? `Removed Google account '${activeName}'.` : "Google Workspace disconnected.",
+            "ok"
+          );
+        } catch (err) {
+          showToast(err.message || "Could not disconnect Google Workspace.", "error");
+        }
+      });
+    }
 
     // Session Token Unlock Form
     el.sessionTokenInput.addEventListener("input", () =>

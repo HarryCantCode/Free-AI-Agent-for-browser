@@ -37,6 +37,16 @@ ToolName = Literal[
     "scroll",
     "press_key",
     "run_js",
+    "gmail_search",
+    "gmail_read",
+    "gmail_draft",
+    "gmail_send",
+    "docs_create",
+    "docs_read",
+    "docs_append",
+    "drive_search",
+    "drive_share_link",
+    "drive_export",
     "ask_user",
     "done",
 ]
@@ -162,6 +172,47 @@ class ActionCall(BaseModel):
         default=None,
         description="Completion summary when tool is done.",
     )
+    # Google Workspace (Gmail, Docs, Drive) fields
+    to: Optional[str] = Field(
+        default=None,
+        description="Recipient email address for gmail_draft or gmail_send.",
+    )
+    subject: Optional[str] = Field(
+        default=None,
+        description="Email subject line for gmail_draft or gmail_send.",
+    )
+    body: Optional[str] = Field(
+        default=None,
+        description="Plain-text email body for gmail_draft or gmail_send.",
+    )
+    message_id: Optional[str] = Field(
+        default=None,
+        description="Gmail message ID for gmail_read.",
+    )
+    doc_title: Optional[str] = Field(
+        default=None,
+        description="Title for docs_create.",
+    )
+    doc_content: Optional[str] = Field(
+        default=None,
+        description="Text content to insert/append for docs_create or docs_append.",
+    )
+    document_id: Optional[str] = Field(
+        default=None,
+        description="Google Docs documentId for docs_read or docs_append.",
+    )
+    file_id: Optional[str] = Field(
+        default=None,
+        description="Google Drive file ID for drive_share_link or drive_export.",
+    )
+    share_role: Optional[Literal["reader", "commenter", "writer"]] = Field(
+        default=None,
+        description="Sharing role for drive_share_link (default: 'reader').",
+    )
+    attachment_path: Optional[str] = Field(
+        default=None,
+        description="Optional path inside exports/ (returned by drive_export) to attach in gmail_draft/gmail_send.",
+    )
 
 
 class TaskPlan(BaseModel):
@@ -238,8 +289,15 @@ Available tools (return 1 to 4 ordered actions in `actions`):
 17. ask_user(question, options): Pause and ask the user for clarification, missing personal info, or creative choices (include 2-5 helpful suggested `options` when applicable).
 18. done(summary): Finish the task and provide a concise final summary (when the user asked for a list or data, include the actual items clearly in `summary`, not just 'exported').
 19. run_js(script, frame_url_contains): Execute JavaScript directly in the active page (or matching iframe) and receive its JSON result; use for complex DOM inspection, computed values, or custom widgets when normal click/type is insufficient.
+20. GOOGLE WORKSPACE (Gmail, Docs, Drive — when connected, use these FAST API tools instead of clicking through web UIs):
+   - docs_create(doc_title, doc_content): Create a new Google Doc via API, insert text, and automatically open the new Doc in a new Edge tab so the user sees it immediately. Returns document_id and url.
+   - docs_read(document_id) / docs_append(document_id, doc_content): Read or append text to an existing Google Doc.
+   - drive_search(query, max_items) / drive_share_link(file_id, share_role) / drive_export(file_id, export_format, filename): Search Drive, get a shareable link, or export pdf/docx/txt to exports/.
+   - gmail_search(query, max_items) / gmail_read(message_id): Search or read Gmail messages.
+   - gmail_draft(to, subject, body, attachment_path) / gmail_send(to, subject, body, attachment_path): Draft or send emails (send the Google Doc shareable link by default; attach a drive_export pdf/docx only if the user explicitly asks for an attachment).
 
 Rules:
+- CREATE DOC & SEND TO X: When Google Workspace is connected and the user asks to "create a doc and send it to X", call docs_create first, then drive_share_link if sharing externally, and finally send/draft the link via gmail_send/gmail_draft (for email addresses) OR open Messenger in Playwright to send the link (for Facebook contacts).
 - DATA SCRAPING & RECALL: When the user asks to scrape, extract, collect, or list data, call scrape(...) on each page. If the user asks you to provide or show the list, include the actual scraped items in done(summary) (and call export_data only if they asked to export/save a file, or in addition to showing the list). If the user asks to recall/show data from an earlier task or memory, call recall_memory(recall_scope='scraped' or 'all') first.
 - GOAL & SURVEY DISCIPLINE: Follow every constraint in USER GOAL and PERSISTENT TASK MEMORY & RULES literally (for example, if the user asked for a 4/5 rating and NOT 5/5, NEVER pick 5/5). Answer EVERY question on the current page before clicking Next/Continue/Submit; if more questions may be below the fold, scroll('down') first—never skip questions. Use remember(note) to save key rules or multi-page progress.
 - CHECKLIST EXECUTION: Follow TASK CHECKLIST in order. Whenever your actions finish one or more checklist items, list their 1-based step numbers in `completed_checklist_steps`.
